@@ -92,8 +92,9 @@ namespace HoloClean
             Is(g.WhyNotTrash(doc) == null, "file tài liệu được phép");
             foreach (string s in new string[] { @"C:\", "C:", "", @"D:\x\..\Windows", @"\\may\chia-se\a", @"C:\a\*", "C:/a/b", @"C:\a:luong", @"C:\a\b.", @"a\b",
                 p.Profile, W + @"\Users", W, p.Windows, p.Windows + @"\System32\a.txt", p.ProgramFiles + @"\X\a.exe", p.ProgramData + @"\a",
-                p.Known[1], p.Local + @"\X\a.db", p.Profile + @"\.ssh\id_rsa", W + @"\Users\Binh\a.zip", W + @"\Tools\App\data.bin", W + @"\Tools", @"C:\hiberfil.sys", @"D:\$RECYCLE.BIN\a" })
+                p.Known[1], p.Local + @"\X\a.db", p.Profile + @"\.ssh\id_rsa", W + @"\Users\Binh\a.zip", W + @"\Tools\App\data.bin", W + @"\Tools", @"C:\hiberfil.sys", @"D:\$RECYCLE.BIN\a", @"D:\.pnpm-store\v10\index\70", @"D:\.cong-cu\a", W + @"\x\.pnpm-store\a" })
                 Is(g.WhyNotTrash(s) != null, "phải chặn: " + s);
+            Is(g.IsAppArea(@"D:\.pnpm-store\v10") && g.IsAppArea(W + @"\x\.pnpm-store\a") && !g.IsAppArea(@"D:\web\.next"), "khóa kho pnpm, không khóa nhầm .next");
             string db = F(@"xampp\mysql\data\ibdata1", 10, 1, 1);
             Is(g.WhyNotTrash(db) != null, "chặn ibdata1");
             Is(g.WhyNotTrash(F(@"vm\may.vhdx", 10, 1, 1)) != null, "chặn ổ đĩa ảo");

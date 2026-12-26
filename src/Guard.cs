@@ -103,6 +103,8 @@ namespace HoloClean
             if (In(path, _p.Local) || In(path, _p.Roaming) || In(path, Path.Combine(_p.Profile, "AppData"))) return true;
             // htdocs nằm trong thư mục cài XAMPP nhưng là dự án của người dùng
             foreach (string s in _p.InstallDirs) if (In(path, s) && !Under(path, s + @"\htdocs")) return true;
+            // Thư mục ẩn của công cụ ngay ở gốc ổ đĩa (D:\.pnpm-store...)
+            if (path.Length > 3 && path[3] == '.') return true;
             // Dữ liệu ứng dụng để ngoài AppData (Zalo cho chọn ổ khác, thư viện game...)
             foreach (string s in path.Substring(Math.Min(3, path.Length)).Split('\\')) if (AppFolders.Contains(s)) return true;
             // .android, .gradle, .ssh...: thư mục ẩn của công cụ ngay dưới hồ sơ người dùng
@@ -114,7 +116,7 @@ namespace HoloClean
         }
 
         static readonly HashSet<string> AppFolders = new HashSet<string>(StringComparer.OrdinalIgnoreCase) {
-            ".git", ".svn", ".hg", // xóa một file bên trong là hỏng cả kho mã
+            ".pnpm-store", ".git", ".svn", ".hg", // xóa một file bên trong là hỏng cả kho mã
             "Zalo Data", "ZaloData", "ZaloPC", "WeChat Files", "xwechat_files", "steamapps", "Epic Games", "Riot Games",
             "XboxGames", "iCloudDrive", "MobileSync", "DockerDesktopWSL", "Virtual Machines" };
 

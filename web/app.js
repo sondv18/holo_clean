@@ -131,8 +131,8 @@ const PAGES = {
     const parts = f.path ? f.path.replace(/\\$/, '').split('\\') : [];
     return head('disk', t('Phân tích dung lượng'), lead, `<button class="btn" data-act="scan">${t('Quét lại')}</button>`) +
       `<div class="crumb"><button data-folder="">${t('Máy này')}</button>${parts.map((p, i) => `<i class="chev right"></i><button data-folder="${esc(i ? parts.slice(0, i + 1).join('\\') : `${p}\\`)}">${esc(p)}</button>`).join('')}<span class="tag">${size(f.size)}</span></div>
-      ${S.summary.devPending ? `<div class="note" style="display:flex;gap:12px;align-items:center"><span style="flex:1">${t('Chưa tính {n} thư mục tự sinh trong dự án (node_modules, vendor, build).', { n: num(S.summary.devPending) })}</span><button class="btn sm" data-act="devMeasure">${t('Đo dung lượng')}</button></div>` : ''}
-      ${f.unread ? `<div class="note">${t('Một số thư mục hệ thống không đọc được nên số đo có thể thấp hơn thực tế.')}</div>` : ''}
+      ${S.summary.devPending ? `<div class="note">${icon('warn')}<span>${t('Chưa tính {n} thư mục tự sinh trong dự án (node_modules, vendor, build).', { n: num(S.summary.devPending) })}</span><button class="btn sm" data-act="devMeasure">${t('Đo dung lượng')}</button></div>` : ''}
+      ${f.unread ? `<div class="note">${icon('warn')}<span>${t('Một số thư mục hệ thống không đọc được nên số đo có thể thấp hơn thực tế.')}</span></div>` : ''}
       <div class="card">${f.kids.map((k) => `<div class="an">${icon(f.path ? 'folder' : 'drive')}<button class="p" style="text-align:left" data-folder="${esc(k.path)}" title="${esc(k.path)}">${esc(k.name)}</button>${bar((k.size / max) * 100)}<em>${size(k.size)}</em>${openBtn(k.path)}</div>`).join('')}
       ${f.files.map((k) => `<div class="an">${icon('n-large')}<span class="p">${esc(k.name)}</span>${bar((k.size / max) * 100, 'v')}<em>${size(k.size)}</em>${openBtn(`${f.path.replace(/\\$/, '')}\\${k.name}`)}</div>`).join('')}
       ${f.kids.length + f.files.length ? '' : `<div class="empty"><p>${f.generated ? t('Thư mục tự sinh của dự án, không hiện chi tiết bên trong.') : t('Thư mục trống')}</p></div>`}</div>`;
@@ -167,7 +167,7 @@ const PAGES = {
     if (wait) return `${html}<div class="sec"><h2>${t('Trong các dự án')}</h2><div class="card empty" style="padding:26px"><p>${t('Tìm thấy {n} thư mục tự sinh. Chúng có rất nhiều file nhỏ nên cần đo riêng, ổ cứng cơ có thể mất vài phút.', { n: num(L.total) })}</p><button class="btn pri" data-act="devMeasure">${t('Đo dung lượng')}</button></div></div>`;
     const by = new Map(L.rows.map((r) => [r.id, r.size]));
     return `${html}<div class="sec"><div class="hdr"><h2>${t('Trong các dự án')} <span class="tag">${num(L.total)}, ${size(L.bytes)}</span></h2><div class="acts"><button class="btn sm" data-act="devOld">${t('Chọn dự án không sửa trong {n} tháng', { n: S.settings.OldMonths })}</button><button class="btn sm" data-act="none">${t('Bỏ chọn')}</button></div></div>
-      <div class="note">${t('Đưa vào Thùng rác. Muốn chạy lại dự án thì phải cài hoặc build lại, cần mạng.')}</div>
+      <div class="note">${icon('warn')}<span>${t('Đưa vào Thùng rác. Muốn chạy lại dự án thì phải cài hoặc build lại, cần mạng.')}</span></div>
       <div class="card">${L.rows.slice(0, S.shown).map((r) => row(r, r.size, S.sel.has(r.id), '', `${t('Dự án sửa lần cuối')} ${date(r.time)}, ${t('khôi phục bằng')} ${esc(r.restore)}${r.shared ? `. ${t('Dùng chung kho pnpm nên thực tế giải phóng ít hơn')}` : ''}`)).join('') || `<div class="empty"><p>${t('Không tìm thấy')}</p></div>`}</div></div>${more(L.rows.length)}${foot('dev', by)}`;
   },
 
@@ -188,8 +188,8 @@ const PAGES = {
 
   history() {
     const L = S.lists.history || [], K = { junk: t('Dọn dẹp rác'), large: t('Tệp dung lượng lớn'), old: t('Tệp lâu không dùng'), dup: t('Tệp trùng lặp'), dev: t('Dọn dẹp cho lập trình'), empty: t('Thư mục rỗng') };
-    return head('old', t('Lịch sử dọn dẹp'), t('Chỉ lưu trên máy này.'), `<button class="btn" data-tool="bin">${t('Mở Thùng rác')}</button>${L.length ? `<button class="btn" data-act="historyClear">${t('Xóa lịch sử')}</button>` : ''}`) +
-      (L.length ? `<div class="card">${L.map((h) => `<div class="row" style="grid-template-columns:minmax(0,1fr) auto"><div><b>${K[h.kind] || esc(h.kind)}</b><small>${stamp(h.time)}, ${num(h.files)} ${t('mục')}${h.skipped ? `, ${t('bỏ qua {n}', { n: num(h.skipped) })}` : ''}</small></div><span class="sz">${size(h.bytes)}</span></div>`).join('')}</div>` : blank('old', t('Chưa dọn lần nào'), ''));
+    return head('history', t('Lịch sử dọn dẹp'), t('Chỉ lưu trên máy này.'), `<button class="btn" data-tool="bin">${t('Mở Thùng rác')}</button>${L.length ? `<button class="btn" data-act="historyClear">${t('Xóa lịch sử')}</button>` : ''}`) +
+      (L.length ? `<div class="card">${L.map((h) => `<div class="row" style="grid-template-columns:minmax(0,1fr) auto"><div><b>${K[h.kind] || esc(h.kind)}</b><small>${stamp(h.time)}, ${num(h.files)} ${t('mục')}${h.skipped ? `, ${t('bỏ qua {n}', { n: num(h.skipped) })}` : ''}</small></div><span class="sz">${size(h.bytes)}</span></div>`).join('')}</div>` : blank('history', t('Chưa dọn lần nào'), ''));
   },
 
   tools: () => head('tools', t('Công cụ Windows'), t('Những phần cần quyền quản trị thì nên để công cụ chính thức của Windows làm.')) +
@@ -210,10 +210,10 @@ const PAGES = {
   },
 };
 const LOCK = () => ({ system: t('Windows hoặc chương trình'), app: t('Ứng dụng quản lý'), data: t('Dữ liệu quan trọng'), excluded: t('Đã loại trừ') });
-const openBtn = (p) => `<button class="link" data-open="${esc(p)}" title="${t('Mở trong Explorer')}" aria-label="${t('Mở trong Explorer')}">↗</button>`;
+const openBtn = (p) => `<button class="exp" data-open="${esc(p)}" title="${t('Mở trong Explorer')}" aria-label="${t('Mở trong Explorer')}">${icon('open')}</button>`;
 function row(f, sz, on, lock, sub) {
   const i = f.path.lastIndexOf('\\');
-  return `<div class="row ${lock ? 'off' : ''}"><input type="checkbox" data-id="${esc(f.id)}" ${on ? 'checked' : ''} ${lock ? 'disabled' : ''} aria-label="${esc(f.path)}"><div class="p" title="${esc(f.path)}"><b>${esc(f.path.slice(i + 1))}</b>${lock ? `<span class="tag w">${lock}</span>` : ''}${f.project ? `<span class="tag">${t('Trong dự án')}</span>` : ''}<small class="p">${esc(f.path.slice(0, i))}</small>${sub ? `<small>${sub}</small>` : f.time ? `<small>${date(f.time)}</small>` : ''}</div><span class="sz">${sz ? size(sz) : ''}</span>${openBtn(f.path)}</div>`;
+  return `<div class="row ${lock ? 'off' : ''}"><input type="checkbox" data-id="${esc(f.id)}" ${on ? 'checked' : ''} ${lock ? 'disabled' : ''} aria-label="${esc(f.path)}"><div class="p" title="${esc(f.path)}"><b>${esc(f.path.slice(i + 1))}</b>${lock ? `<span class="tag w">${icon('lock')}${lock}</span>` : ''}${f.project ? `<span class="tag">${t('Trong dự án')}</span>` : ''}<small class="p">${esc(f.path.slice(0, i))}</small>${sub ? `<small>${sub}</small>` : f.time ? `<small>${date(f.time)}</small>` : ''}</div><span class="sz">${sz ? size(sz) : ''}</span>${openBtn(f.path)}</div>`;
 }
 const more = (n) => (n > S.shown ? `<p style="text-align:center;margin:14px"><button class="btn" data-act="showMore">${t('Hiện thêm')}</button></p>` : '');
 function foot(kind, by) {
@@ -221,7 +221,7 @@ function foot(kind, by) {
   return `<div class="foot"><span>${S.sel.size ? t('Đã chọn {n} mục, {s}', { n: num(S.sel.size), s: size(b) }) : t('Chưa chọn mục nào')}</span><button class="btn danger" data-trash="${kind}" data-bytes="${b}" ${S.sel.size ? '' : 'disabled'}>${kind === 'empty' ? t('Xóa thư mục rỗng') : t('Đưa vào Thùng rác')}</button></div>`;
 }
 function filePage(kind, title, lead, timeLabel) {
-  const ic = kind === 'empty' ? 'folder' : kind;
+  const ic = kind;
   if (!S.summary?.live) return needScan(ic, title, lead);
   const L = S.lists[kind]; if (!L) return head(ic, title, lead);
   if (!L.rows.length) return head(ic, title, lead) + blank('check', t('Không tìm thấy'), '');
@@ -237,7 +237,7 @@ function junkPage(groups, ic, title, lead) {
   const l = S.junk.filter((c) => groups.includes(c.group)), pick = l.filter((c) => S.junkSel.has(c.id) && !c.busy);
   if (!l.length) return head(ic, title, lead, again) + blank('check', t('Không có gì để dọn'), '');
   return head(ic, title, lead, `${again}<button class="btn pri" data-act="junkClean" data-ids="${pick.map((c) => c.id).join(',')}" ${pick.length ? '' : 'disabled'}>${t('Dọn dẹp')} ${pick.length ? `(${size(pick.reduce((a, c) => a + c.size, 0))})` : ''}</button>`) +
-    groups.map((g) => { const x = l.filter((c) => c.group === g); return x.length ? `<div class="sec"><h2>${G[g]}</h2><div class="card">${x.map((c) => `<label class="row ${c.busy ? 'off' : ''}"><input type="checkbox" data-junk="${c.id}" ${S.junkSel.has(c.id) && !c.busy ? 'checked' : ''} ${c.busy ? 'disabled' : ''}><div><b>${esc(t(c.name))}</b>${c.busy ? `<span class="tag w">${t('Hãy đóng {n} trước', { n: esc(c.busy) })}</span>` : ''}<small>${esc(t(c.note))} ${num(c.files)} ${t('tệp')}.</small></div><span class="sz">${size(c.size)}</span>${c.path ? openBtn(c.path) : '<span></span>'}</label>`).join('')}</div></div>` : ''; }).join('');
+    groups.map((g) => { const x = l.filter((c) => c.group === g); return x.length ? `<div class="sec"><h2>${g === 'browser' ? icon('browser') : ''}${G[g]}</h2><div class="card">${x.map((c) => `<label class="row ${c.busy ? 'off' : ''}"><input type="checkbox" data-junk="${c.id}" ${S.junkSel.has(c.id) && !c.busy ? 'checked' : ''} ${c.busy ? 'disabled' : ''}><div><b>${esc(t(c.name))}</b>${c.busy ? `<span class="tag w">${t('Hãy đóng {n} trước', { n: esc(c.busy) })}</span>` : ''}<small>${esc(t(c.note))} ${num(c.files)} ${t('tệp')}.</small></div><span class="sz">${size(c.size)}</span>${c.path ? openBtn(c.path) : '<span></span>'}</label>`).join('')}</div></div>` : ''; }).join('');
 }
 
 /* ---------- hộp thoại ---------- */

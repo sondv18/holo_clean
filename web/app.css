@@ -114,7 +114,9 @@ label.row{cursor:pointer}label.row:hover{background:var(--hover)}
 input[type=checkbox]{width:18px;height:18px;accent-color:var(--accent);margin:0;cursor:pointer}
 .tag{display:inline-block;font-size:12px;font-weight:600;border-radius:6px;padding:1px 8px;background:var(--accent-soft);margin-left:7px}
 .tag.w{background:var(--amber-bg);color:var(--amber)}
-.note{background:var(--amber-bg);color:var(--amber);border-radius:11px;padding:10px 15px;margin-bottom:15px;font-size:14px}
+.note{display:flex;gap:11px;align-items:center;background:var(--amber-bg);color:var(--amber);border-radius:11px;padding:10px 15px;margin-bottom:15px;font-size:14px}
+.note>span{flex:1}.note>img{width:22px;flex:none}.tag img{width:13px;display:inline-block;vertical-align:-2px;margin-right:5px}.sec h2 img{width:23px;display:inline-block;vertical-align:-5px;margin-right:9px}
+.exp{padding:4px;border-radius:7px}.exp:hover{background:var(--accent-soft)}.exp img{width:20px}
 .foot{position:sticky;bottom:-24px;margin:16px -26px -24px;padding:13px 26px;background:var(--bg2);border-top:1px solid var(--line);display:flex;align-items:center;gap:14px;z-index:5}.foot span{flex:1}
 .crumb{display:flex;gap:4px;flex-wrap:wrap;align-items:center;margin-bottom:11px}.crumb button{padding:3px 9px;border-radius:7px;font-weight:600}.crumb button:hover{background:var(--hover)}
 .an{display:grid;grid-template-columns:28px minmax(0,1fr) 30% 88px 30px;gap:14px;align-items:center;padding:8px 16px;border-bottom:1px solid var(--line);width:100%;text-align:left}.an:last-child{border:0}.an img{width:24px}
