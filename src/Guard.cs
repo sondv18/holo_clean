@@ -98,8 +98,21 @@ namespace HoloClean
             return false;
         }
 
+        /// <summary>Thư mục web của XAMPP: nằm trong vùng ứng dụng nhưng các mục con là dự án của người dùng. Tương tự với thư mục cá nhân đã chuyển sang HOLOData.</summary>
+        public bool IsWebRoot(string path)
+        {
+            foreach (string s in _p.InstallDirs) if (Same(path, s + @"\htdocs")) return true;
+            string[] h = path.TrimEnd('\\').Split('\\');
+            return h.Length == 4 && Moved(h) && h[2].Equals("Personal", StringComparison.OrdinalIgnoreCase);
+        }
+
+        static bool Moved(string[] h) { return h.Length > 1 && h[1].Equals("HOLOData", StringComparison.OrdinalIgnoreCase); }
+
         public bool IsAppArea(string path)
         {
+            // Dữ liệu ứng dụng đã chuyển sang ổ khác: khóa như lúc còn trong AppData. Riêng nội dung thư mục cá nhân vẫn là của người dùng
+            string[] h = path.TrimEnd('\\').Split('\\');
+            if (Moved(h) && !(h.Length > 4 && h[2].Equals("Personal", StringComparison.OrdinalIgnoreCase))) return true;
             if (In(path, _p.Local) || In(path, _p.Roaming) || In(path, Path.Combine(_p.Profile, "AppData"))) return true;
             // htdocs nằm trong thư mục cài XAMPP nhưng là dự án của người dùng
             foreach (string s in _p.InstallDirs) if (In(path, s) && !Under(path, s + @"\htdocs")) return true;

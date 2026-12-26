@@ -80,6 +80,15 @@ namespace HoloClean
         readonly Guard _g;
         public Scanner(Guard g) { _g = g; }
 
+        /// <summary>Tiến độ của một ổ. Left về 0 là quét xong ổ đó.</summary>
+        public class DriveScan { public Node Root; public Disk Disk; public Seen Seen; public long Files, Bytes; public int Left; public volatile string Path = ""; }
+        /// <summary>Đếm dần trong lúc quét, cùng điều kiện với danh sách cuối. Riêng thư mục rỗng là số tạm: chưa gộp các thư mục rỗng lồng nhau.</summary>
+        public class LiveCount { public long Large, LargeBytes, Old, OldBytes, Empty, Dev; }
+        public readonly LiveCount Live = new LiveCount();
+        public long LargeMin = 100 << 20, OldMin = 10 << 20;
+        public int OldMonths = 6;
+        DateTime _oldLimit;
+
         static readonly HashSet<string> Markers = new HashSet<string>(StringComparer.OrdinalIgnoreCase) {
             ".git", ".svn", ".hg", "package.json", "composer.json", "pubspec.yaml", "Cargo.toml", "pom.xml",
             "build.gradle", "build.gradle.kts", "go.mod", "pyproject.toml", "requirements.txt", "CMakeLists.txt" };
@@ -103,7 +112,19 @@ namespace HoloClean
             DateTime t0 = DateTime.UtcNow;
             ScanIndex ix = new ScanIndex();
             long files = 0, bytes = 0, unread = 0;
-            string current = "";
+            _oldLimit = DateTime.UtcNow.AddMonths(-OldMonths);
+            Dictionary<Node, DriveScan> drives = new Dictionary<Node, DriveScan>(); // chỉ thêm trước khi các luồng chạy
+            List<DriveScan> order = new List<DriveScan>();
+            Func<string, object> state = delegate(string at)
+            {
+                return new
+                {
+                    stage = "scan", files = Interlocked.Read(ref files), bytes = Interlocked.Read(ref bytes), path = at,
+                    drives = order.Select(d => new { name = d.Root.Name, kind = !d.Disk.Known ? "" : d.Disk.Hdd ? "HDD" : "SSD", files = Interlocked.Read(ref d.Files), path = d.Path, done = Volatile.Read(ref d.Left) == 0 }).ToList(),
+                    large = Interlocked.Read(ref Live.Large), largeBytes = Interlocked.Read(ref Live.LargeBytes), old = Interlocked.Read(ref Live.Old), oldBytes = Interlocked.Read(ref Live.OldBytes),
+                    empty = Interlocked.Read(ref Live.Empty), dev = Interlocked.Read(ref Live.Dev)
+                };
+            };
             List<Thread> ts = new List<Thread>();
             Dictionary<string, Pool> pools = new Dictionary<string, Pool>();
             foreach (string r in roots)
@@ -114,6 +135,8 @@ namespace HoloClean
                 Disk disk = Disk.Of(r);
                 ix.Disks[n] = disk;
                 ix.Seen[n] = new Seen(disk.Ntfs);
+                DriveScan ds = new DriveScan(); ds.Root = n; ds.Disk = disk; ds.Seen = ix.Seen[n]; ds.Left = 1;
+                drives[n] = ds; order.Add(ds);
                 // Mỗi ổ cứng VẬT LÝ một hàng đợi: ổ cơ chậm không cản SSD, và C, D chung một ổ cứng thì không giành nhau đầu đọc
                 Pool pool;
                 if (pools.TryGetValue(disk.Key, out pool)) { pool.Push(n); continue; }
@@ -127,13 +150,19 @@ namespace HoloClean
                         List<DevDir> dev = new List<DevDir>();
                         pool.Run(job, delegate(Node k)
                         {
+                            DriveScan at = drives[Root(k)];
                             string path = k.Path;
-                            if (!Fs.List(path, l)) { k.Unread = true; Interlocked.Increment(ref unread); }
-                            Visit(k, path, l, mine, dev, pool, ix.Seen[Root(k)]);
-                            Interlocked.Add(ref files, k.OwnFiles);
-                            Interlocked.Add(ref bytes, k.OwnSize);
-                            current = path;
-                            job.Report(delegate { return new { stage = "scan", files = Interlocked.Read(ref files), bytes = Interlocked.Read(ref bytes), path = current }; });
+                            try
+                            {
+                                if (!Fs.List(path, l)) { k.Unread = true; Interlocked.Increment(ref unread); }
+                                Visit(k, path, l, mine, dev, pool, at);
+                                if (l.Count == 0 && !k.Unread && k.Parent != null && k.Area == Area.None) Interlocked.Increment(ref Live.Empty);
+                                Interlocked.Add(ref files, k.OwnFiles); Interlocked.Add(ref at.Files, k.OwnFiles);
+                                Interlocked.Add(ref bytes, k.OwnSize); Interlocked.Add(ref at.Bytes, k.OwnSize);
+                                at.Path = path;
+                            }
+                            finally { Interlocked.Decrement(ref at.Left); }
+                            job.Report(delegate { return state(path); });
                         });
                         lock (ix) { ix.Files.AddRange(mine); ix.Dev.AddRange(dev); }
                     }));
@@ -170,6 +199,7 @@ namespace HoloClean
                 SpinWait sw = new SpinWait();
                 while (Volatile.Read(ref _pending) > 0 && !job.Cancel)
                 {
+                    if (job.Paused) { job.Rest(); continue; }
                     Node n;
                     if (!_work.TryPop(out n)) { sw.SpinOnce(); continue; }
                     try { visit(n); }
@@ -241,7 +271,7 @@ namespace HoloClean
             foreach (Node k in n.Kids) Resort(k);
         }
 
-        void Visit(Node n, string path, List<Entry> l, List<FileRec> mine, List<DevDir> dev, Pool pool, Seen seen)
+        void Visit(Node n, string path, List<Entry> l, List<FileRec> mine, List<DevDir> dev, Pool pool, DriveScan at)
         {
             HashSet<string> names = null;
             if (l.Count < 5000)
@@ -255,6 +285,7 @@ namespace HoloClean
                 if ((n.Area & (Area.System | Area.App)) == 0)
                     foreach (Entry e in l) if (Markers.Contains(e.Name)) { n.Area |= Area.Project; break; }
             }
+            bool web = _g.IsWebRoot(path);
             foreach (Entry e in l)
             {
                 if (e.IsLink) { n.HasLink = true; continue; }
@@ -262,7 +293,7 @@ namespace HoloClean
                 {
                     n.OwnFiles++;
                     // Hardlink: chỉ tính ở tên gặp trước. Tổng luôn đúng, còn phần chia giữa hai thư mục có thể đổi theo lần quét
-                    long disk = seen.Add(e.Id) ? e.Alloc : 0;
+                    long disk = at.Seen.Add(e.Id) ? e.Alloc : 0;
                     n.OwnSize += disk;
                     if (e.Write > n.Newest) n.Newest = e.Write;
                     if (e.Size >= MinFile && !e.IsCloud)
@@ -271,11 +302,14 @@ namespace HoloClean
                         f.Dir = n; f.Name = e.Name; f.Size = e.Size; f.Disk = disk; f.Fid = e.Id; f.Change = e.Change; f.Write = e.Write;
                         f.Used = e.Access > e.Newest ? e.Access : e.Newest;
                         mine.Add(f);
+                        if (IsLarge(f, LargeMin)) { Interlocked.Increment(ref Live.Large); Interlocked.Add(ref Live.LargeBytes, disk); }
+                        if (IsOld(f, _oldLimit, OldMin)) { Interlocked.Increment(ref Live.Old); Interlocked.Add(ref Live.OldBytes, disk); }
                     }
                     continue;
                 }
                 Node k = new Node();
                 k.Name = e.Name; k.Parent = n; k.Area = n.Area;
+                if (web) k.Area &= ~Area.App; // không thừa hưởng khóa của XAMPP; các dòng dưới vẫn xét lại từng mục
                 string kp = Fs.Join(path, e.Name);
                 if ((k.Area & Area.System) == 0 && _g.IsSystemArea(kp)) k.Area |= Area.System;
                 if ((k.Area & (Area.System | Area.App)) == 0 && _g.IsAppArea(kp)) k.Area |= Area.App;
@@ -288,12 +322,12 @@ namespace HoloClean
                             k.Area |= Area.Generated;
                             DevDir d = new DevDir();
                             d.Kind = g[0]; d.Dir = k; d.Project = n; d.Restore = g[2];
-                            dev.Add(d);
+                            dev.Add(d); Interlocked.Increment(ref Live.Dev);
                             break;
                         }
                 if (n.Kids == null) n.Kids = new List<Node>();
                 n.Kids.Add(k);
-                if ((k.Area & Area.Generated) == 0) pool.Push(k); // phần tự sinh đo sau, khi người dùng cần
+                if ((k.Area & Area.Generated) == 0) { Interlocked.Increment(ref at.Left); pool.Push(k); } // phần tự sinh đo sau, khi người dùng cần
             }
         }
 
@@ -323,16 +357,18 @@ namespace HoloClean
             return null;
         }
 
+        static bool IsLarge(FileRec f, long min) { return f.Disk >= min && (f.Dir.Area & (Area.Excluded | Area.Generated)) == 0; }
+        static bool IsOld(FileRec f, DateTime limit, long min) { return f.Dir.Area == Area.None && f.Disk >= min && f.Used < limit && Lock(f) == null; }
         public static List<FileRec> Large(ScanIndex ix, long min)
         {
-            return ix.Files.Where(f => f.Disk >= min && (f.Dir.Area & (Area.Excluded | Area.Generated)) == 0)
+            return ix.Files.Where(f => IsLarge(f, min))
                 .OrderByDescending(f => f.Disk).ToList();
         }
 
         public static List<FileRec> Old(ScanIndex ix, int months, long min)
         {
             DateTime limit = DateTime.UtcNow.AddMonths(-months);
-            return ix.Files.Where(f => f.Dir.Area == Area.None && f.Disk >= min && f.Used < limit && Lock(f) == null)
+            return ix.Files.Where(f => IsOld(f, limit, min))
                 .OrderByDescending(f => f.Disk).ToList();
         }
 
@@ -421,6 +457,12 @@ namespace HoloClean
         }
 
         static string Hash(string path, long size, bool full, Job job, ref long done, long total, string stage, HashCache cache, out long change)
+        {
+            long[] t = Fs.Times(path);
+            try { return Read(path, size, full, job, ref done, total, stage, cache, out change); }
+            finally { Fs.KeepAccess(path, t); }
+        }
+        static string Read(string path, long size, bool full, Job job, ref long done, long total, string stage, HashCache cache, out long change)
         {
             change = 0;
             byte[] buf = new byte[1 << 20];

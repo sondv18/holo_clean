@@ -17,7 +17,7 @@ namespace HoloClean
     public class Settings
     {
         public string Name = "", Lang = "vi", Mode = "system", Accent = "blue";
-        public int OldMonths = 6, LargeMb = 100, DupMb = 1, TempHours = 72, Accepted = 0, KeepScan = 1, AutoScan = 1, UpdateCheck = 1;
+        public int OldMonths = 6, LargeMb = 100, DupMb = 1, MoveGb = 1, TempHours = 72, Accepted = 0, KeepScan = 1, AutoScan = 1, UpdateCheck = 1;
         public List<string> Excluded = new List<string>(), SkipDrives = new List<string>();
     }
 
@@ -78,6 +78,7 @@ namespace HoloClean
         readonly object _ixGate = new object();
         Settings _set;
         ScanIndex _ix;
+        Mover _mover;
         List<AppItem> _apps;
         HashCache _hash;
         Release _ready;
@@ -100,6 +101,8 @@ namespace HoloClean
             _guard = new Guard(_places);
             _junk = new Junk(_places, _guard);
             _trash.Owner = form.Handle;
+            List<MoveJob> moves = Store.Load<List<MoveJob>>("moves.json");
+            _mover = new Mover(_places, new RealWhere(), _trash, moves, delegate { Store.Save("moves.json", moves); });
             LoadInstallDirs();
             Updater.CleanUp(UpdateDir);
             Apply();
@@ -124,6 +127,7 @@ namespace HoloClean
             s.OldMonths = Math.Max(1, Math.Min(120, s.OldMonths));
             s.LargeMb = Math.Max(10, Math.Min(100000, s.LargeMb));
             s.DupMb = Math.Max(1, Math.Min(10000, s.DupMb));
+            s.MoveGb = Math.Max(0, Math.Min(1000, s.MoveGb));
             s.TempHours = Math.Max(24, Math.Min(8760, s.TempHours));
             if (s.Excluded == null) s.Excluded = new List<string>();
             s.SkipDrives = (s.SkipDrives ?? new List<string>()).Where(d => d != null && d.Length == 3 && d.EndsWith(@":\")).Distinct().ToList();
@@ -148,6 +152,8 @@ namespace HoloClean
             lock (_jobs) foreach (KeyValuePair<string, Job> p in _jobs) if (slot.Length == 0 || slot == p.Key) p.Value.Cancel = true;
         }
 
+        void PauseJob(string slot, bool on) { lock (_jobs) { Job j; if (_jobs.TryGetValue(slot, out j)) j.Paused = on; } }
+
         public void Handle(string json)
         {
             Dictionary<string, object> m = Store.Json().DeserializeObject(json) as Dictionary<string, object>;
@@ -157,6 +163,7 @@ namespace HoloClean
             Dictionary<string, object> a = (m.ContainsKey("args") ? m["args"] as Dictionary<string, object> : null) ?? new Dictionary<string, object>();
             if (method == "window") { _form.WindowCommand(Str(a, "cmd")); return; }
             if (method == "cancel") { CancelJob(Str(a, "slot")); return; }
+            if (method == "pause") { PauseJob(Str(a, "slot"), Str(a, "on") == "True"); return; }
             Thread t = new Thread(delegate() // STA vì lệnh Thùng rác của Windows cần
             {
                 try { Post(new { id = id, ok = true, data = Run(method, a) }); }
@@ -291,7 +298,8 @@ namespace HoloClean
                         LoadInstallDirs();
                         List<string> roots = FixedDrives().Select(d => d.Name).Where(d => !_set.SkipDrives.Contains(d)).ToList();
                         if (roots.Count == 0) throw new UserError("Chưa chọn ổ nào để quét, hãy vào Cài đặt.");
-                        ScanIndex x = new Scanner(_guard).Scan(roots, j);
+                        Scanner sc = new Scanner(_guard); sc.LargeMin = _set.LargeMb * 1048576L; sc.OldMonths = _set.OldMonths;
+                        ScanIndex x = sc.Scan(roots, j);
                         if (x == null) return null;
                         object s;
                         lock (_ixGate) { _ix = x; s = Summary(); }
@@ -330,6 +338,36 @@ namespace HoloClean
                     });
                 case "folder": lock (_ixGate) return Folder(Str(a, "path"));
                 case "list": lock (_ixGate) return ListOf(Str(a, "kind"));
+                case "preview":
+                    {
+                        // Chỉ nhận mã của tệp đã quét và không bị khóa, không nhận đường dẫn từ giao diện
+                        int pid = int.Parse(Str(a, "id"));
+                        string at;
+                        lock (_ixGate)
+                        {
+                            FileRec f = Ix().Files.FirstOrDefault(x => x.Id == pid);
+                            if (f == null || Scanner.Lock(f) != null) return null;
+                            at = f.Path;
+                        }
+                        MediaInfo m = Media.Read(at, Str(a, "big") == "True" ? 420 : 120);
+                        return new { img = m.Img, w = m.W, h = m.H, kbps = m.Kbps, secs = m.Secs };
+                    }
+                case "play":
+                    {
+                        // Chỉ mở ảnh, video, nhạc đã quét bằng phần mềm mặc định; không mở loại khác vì có thể là chương trình
+                        int pid = int.Parse(Str(a, "id"));
+                        string at;
+                        lock (_ixGate)
+                        {
+                            FileRec f = Ix().Files.FirstOrDefault(x => x.Id == pid);
+                            if (f == null || Scanner.Lock(f) != null || !Media.CanPlay(f.Name)) throw new UserError("Không mở được tệp này.");
+                            at = f.Path;
+                        }
+                        if (!Fs.Exists(at)) throw new UserError("Không còn tồn tại");
+                        try { using (Process.Start(new ProcessStartInfo(at) { UseShellExecute = true })) { } }
+                        catch (System.ComponentModel.Win32Exception) { throw new UserError("Không mở được tệp này."); }
+                        return true;
+                    }
                 case "trash":
                     return Exclusive<object>("index", true, delegate(Job j)
                     {
@@ -344,13 +382,61 @@ namespace HoloClean
                             return Done(kind, "", c);
                         }
                     });
-                case "apps": LoadInstallDirs(); return _apps.Select(x => new { id = x.Id, name = x.Name, publisher = x.Publisher, version = x.Version, date = x.Date, guess = x.DateGuess, size = x.Size }).ToList();
+                case "apps": LoadInstallDirs(); return _apps.Select(x => new { id = x.Id, name = x.Name, publisher = x.Publisher, version = x.Version, date = x.Date, guess = x.DateGuess, size = x.Size, system = x.System, keep = x.NoRemove, folder = x.Folder, url = Web(x.Url), used = x.Used == DateTime.MinValue ? 0 : Ms(x.Used) }).ToList();
+                case "appIcons": return _apps.Select(x => new { id = x.Id, img = Apps.IconOf(x) }).Where(x => x.img != null).ToList();
+                case "appHome":
+                    {
+                        AppItem w = AppOf(a);
+                        if (Web(w.Url).Length == 0) throw new UserError("Ứng dụng này không khai báo trang chủ.");
+                        try { using (Process.Start(new ProcessStartInfo(Web(w.Url)) { UseShellExecute = true })) { } }
+                        catch (System.ComponentModel.Win32Exception) { throw new UserError("Không mở được trình duyệt."); }
+                        return true;
+                    }
                 case "uninstall":
-                    AppItem app = _apps.Find(delegate(AppItem x) { return x.Id == int.Parse(Str(a, "id")) && x.Name == Str(a, "name"); });
-                    if (app == null) throw new UserError("Không tìm thấy ứng dụng, hãy tải lại danh sách.");
+                    AppItem app = AppOf(a);
+                    if (app.System || app.NoRemove) throw new UserError("Mục này được bảo vệ. Nếu chắc chắn, hãy gỡ trong Cài đặt Windows.");
                     try { Apps.Uninstall(app); } catch (System.ComponentModel.Win32Exception) { throw new UserError("Đã hủy hoặc không mở được trình gỡ cài đặt."); }
                     return true;
-                case "startup": return new Startup().List().Select(s => new { id = s.Id, name = s.Name, command = s.Command, admin = s.Admin, on = s.Enabled }).ToList();
+                case "startup":
+                    {
+                        List<StartItem> sl = new Startup().List(); Startup.Describe(sl); LoadInstallDirs();
+                        Dictionary<string, string> mine = Store.Load<Dictionary<string, string>>("startup-added.json");
+                        return sl.Select(s => { AppItem o = OwnerOf(s.Exe); return new { id = s.Id, name = s.Name, command = s.Command, admin = s.Admin, on = s.Enabled, exe = s.Exe, publisher = s.Publisher, about = s.About, kind = s.Kind, advice = s.Advice, gone = s.Gone, mem = s.Memory,
+                            icon = s.Gone || s.Exe.Length == 0 ? null : Media.Icon(s.Exe, 0), mine = s.Scope == "user" && mine.ContainsKey(s.Name) && mine[s.Name] == s.Command,
+                            app = o == null || Web(o.Url).Length == 0 ? null : new { id = o.Id, name = o.Name, url = Web(o.Url) } }; }).ToList();
+                    }
+                case "moveList": LoadInstallDirs(); return MoveList();
+                case "moveSize":
+                    {
+                        MoveRule mr = _mover.Rule(Str(a, "id")); List<string> at = new List<string> { _mover.PathOf(mr) }; at.AddRange(mr.Extra);
+                        long[] m = Mover.Measure(at.Distinct(StringComparer.OrdinalIgnoreCase), new Job());
+                        return new { size = m[0], files = m[1] };
+                    }
+                case "moveRun":
+                    {
+                        string to = Str(a, "drive"), src = _mover.PathOf(_mover.Rule(Str(a, "id")));
+                        if (!FixedDrives().Any(d => d.Name == to) || to == Path.GetPathRoot(src)) throw new UserError("Hãy chọn ổ khác với ổ đang chứa dữ liệu.");
+                        return Exclusive<object>("move", true, delegate(Job j) { MoveJob done = _mover.Move(Str(a, "id"), to, j); return done == null ? null : new { bytes = done.Bytes, files = done.Files, to = done.To }; });
+                    }
+                case "moveUndo": return Exclusive<object>("move", true, delegate(Job j) { _mover.Undo(Str(a, "id")); return true; });
+                case "moveRecover": return Exclusive<object>("move", true, delegate(Job j) { MoveJob bad = _mover.JobOf(Str(a, "id")); if (bad != null) _mover.Recover(bad); return true; });
+                case "moveClean": return Exclusive<object>("move", true, delegate(Job j) { return Done("move", Str(a, "id"), _mover.CleanOld(Str(a, "id"), j)); });
+                case "moveOpen":
+                    {
+                        MoveRule mr = _mover.Rule(Str(a, "id")); string file = Str(a, "help") == "True" ? mr.Url : LaunchOf(mr);
+                        if (string.IsNullOrEmpty(file)) throw new UserError("Không tìm thấy ứng dụng, hãy tự mở từ menu Start.");
+                        try { using (Process.Start(new ProcessStartInfo(file) { UseShellExecute = true })) { } }
+                        catch (System.ComponentModel.Win32Exception) { throw new UserError("Không mở được, hãy tự mở từ menu Start."); }
+                        return true;
+                    }
+                case "startupAdd": return AddStartup();
+                case "startupRemove":
+                    {
+                        string sn = Str(a, "name"); Dictionary<string, string> mine = Store.Load<Dictionary<string, string>>("startup-added.json");
+                        if (!mine.ContainsKey(sn)) throw new UserError("Chỉ bỏ được mục do HOLO Clean thêm.");
+                        new Startup().Remove(sn, mine[sn]); mine.Remove(sn); Store.Save("startup-added.json", mine);
+                        return true;
+                    }
                 case "startupSet": new Startup().Set(Str(a, "id"), Str(a, "on") == "True"); return true;
                 case "history": return Store.History();
                 case "historyClear": Store.ClearHistory(); return true;
@@ -360,6 +446,68 @@ namespace HoloClean
             throw new UserError("Lệnh không hợp lệ");
         }
 
+        AppItem AppFor(MoveRule r) { return _apps.Find(x => r.Apps.Any(n => x.Name.StartsWith(n, StringComparison.OrdinalIgnoreCase)) && !x.Publisher.StartsWith("Google\\Chrome")); }
+        string LaunchOf(MoveRule r)
+        {
+            AppItem x = AppFor(r); if (x == null) return null;
+            int n; string exe = Apps.IconPath(x.Icon, out n);
+            return exe.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) && !Apps.IsRemover(exe) && File.Exists(exe) ? exe : null;
+        }
+        object MoveList()
+        {
+            List<object> l = new List<object>();
+            foreach (MoveRule r in _mover.Rules())
+            {
+                string path = _mover.PathOf(r); MoveJob j = _mover.JobOf(r.Id);
+                if (r.Kind != "env" && r.Kind != "folder") foreach (string e in r.Extra) if (!Fs.IsDir(path) && Fs.IsDir(e)) path = e;
+                if (j == null && !Fs.IsDir(path)) continue;
+                AppItem x = r.Apps.Length > 0 ? AppFor(r) : null;
+                l.Add(new { id = r.Id, name = r.Name, note = r.Note, group = r.Group, kind = r.Kind, path = path, why = j == null && (r.Kind == "env" || r.Kind == "folder") ? _mover.WhyNot(r) : null, steps = r.Steps, busy = r.Busy, after = r.After, help = r.Url != null, launch = LaunchOf(r) != null,
+                    icon = x == null ? null : Apps.IconOf(x), sub = r.Sub == null ? "" : Mover.Root + "\\" + r.Sub, state = j == null ? "" : j.State, from = j == null ? "" : j.From, to = j == null ? "" : j.To, backup = j == null ? "" : j.Backup, bytes = j == null ? 0 : j.Bytes, time = j == null ? 0 : j.Time });
+            }
+            return l;
+        }
+        /// <summary>Có kho mã hoặc file khóa phiên bản thì mới chắc là dự án, không phải ruột của phần mềm đã cài (vd pgAdmin).</summary>
+        static bool Sure(DevDir d)
+        {
+            if (d.Kind != "node_modules" && d.Kind != ".next" && d.Kind != ".nuxt") return true;
+            string p = d.Project.Path;
+            foreach (string f in new string[] { "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "bun.lockb", "bun.lock", ".git" }) if (Fs.Exists(Fs.Join(p, f))) return true;
+            return false;
+        }
+        object AddStartup()
+        {
+            string pick = null;
+            _form.Invoke((MethodInvoker)delegate
+            {
+                using (OpenFileDialog d = new OpenFileDialog()) { d.Filter = "EXE (*.exe)|*.exe"; if (d.ShowDialog(_form) == DialogResult.OK) pick = d.FileName; }
+            });
+            if (pick == null) return "";
+            string name = new Startup().Add(pick);
+            Dictionary<string, string> mine = Store.Load<Dictionary<string, string>>("startup-added.json");
+            mine[name] = "\"" + pick + "\""; Store.Save("startup-added.json", mine);
+            return "user|" + name;
+        }
+        /// <summary>Ứng dụng đã cài chứa tệp này, để lấy trang web nhà phát hành.</summary>
+        AppItem OwnerOf(string exe)
+        {
+            AppItem best = null;
+            foreach (AppItem x in _apps)
+                if (x.Folder.Length > 0 && exe.StartsWith(x.Folder + "\\", StringComparison.OrdinalIgnoreCase) && (best == null || x.Folder.Length > best.Folder.Length)) best = x;
+            return best;
+        }
+        AppItem AppOf(Dictionary<string, object> a)
+        {
+            AppItem app = _apps.Find(delegate(AppItem x) { return x.Id == int.Parse(Str(a, "id")) && x.Name == Str(a, "name"); });
+            if (app == null) throw new UserError("Không tìm thấy ứng dụng, hãy tải lại danh sách.");
+            return app;
+        }
+        /// <summary>Chỉ nhận địa chỉ http/https, vì đây là chữ do trình cài đặt tự ghi.</summary>
+        static string Web(string url)
+        {
+            Uri u;
+            return Uri.TryCreate(url, UriKind.Absolute, out u) && (u.Scheme == "https" || u.Scheme == "http") && u.Host.Contains(".") ? u.AbsoluteUri : "";
+        }
         static IEnumerable<DriveInfo> FixedDrives() { return DriveInfo.GetDrives().Where(d => d.DriveType == DriveType.Fixed && d.IsReady); }
         static object Drives()
         {
@@ -443,15 +591,19 @@ namespace HoloClean
             if (kind == "large" || kind == "old")
             {
                 List<FileRec> l = kind == "large" ? Scanner.Large(x, _set.LargeMb * 1048576L) : Scanner.Old(x, _set.OldMonths, 10 << 20);
-                return new { total = l.Count, bytes = l.Sum(f => f.Disk), rows = l.Take(MaxRows).Select(f => new { id = f.Id, path = f.Path, size = f.Disk, linked = f.Linked, time = Ms(kind == "old" ? f.Used : f.Write), locked = Scanner.Lock(f), project = (f.Dir.Area & Area.Project) != 0 }).ToList() };
+                List<FileRec> open = l.Where(f => Scanner.Lock(f) == null && !f.Linked).ToList();
+                return new { total = l.Count, bytes = l.Sum(f => f.Disk), open = open.Count, free = open.Sum(f => f.Disk), scanned = x.Roots.Sum(r => r.Size),
+                    drives = l.GroupBy(f => Path.GetPathRoot(f.Path).ToUpperInvariant()).Select(g => new { name = g.Key, size = g.Sum(f => f.Disk) }).OrderBy(g => g.name).ToList(),
+                    kinds = l.GroupBy(f => Media.Kind(f.Name)).Select(g => new { kind = g.Key, count = g.Count(), size = g.Sum(f => f.Disk) }).OrderByDescending(g => g.size).ToList(),
+                    rows = l.Take(MaxRows).Select(f => new { kind = Media.Kind(f.Name), id = f.Id, path = f.Path, size = f.Disk, linked = f.Linked, time = Ms(kind == "old" ? f.Used : f.Write), locked = Scanner.Lock(f), project = (f.Dir.Area & Area.Project) != 0 }).ToList() };
             }
             if (kind == "dup")
             {
                 if (x.Dups == null) return null;
-                return new { total = x.Dups.Count, bytes = x.Dups.Sum(g => g.Size * (g.Files.Count - 1)), rows = x.Dups.Take(500).Select(g => new { id = g.Id, size = g.Size, files = g.Files.Select(f => new { id = f.Id, path = f.Path, time = Ms(f.Write) }).ToList() }).ToList() };
+                return new { total = x.Dups.Count, bytes = x.Dups.Sum(g => g.Size * (g.Files.Count - 1)), files = x.Dups.Sum(g => g.Files.Count), keep = x.Dups.Sum(g => g.Size), rows = x.Dups.Take(MaxRows).Select(g => new { id = g.Id, size = g.Size, kind = Media.Kind(g.Files[g.Files.Count - 1].Name), files = g.Files.Select(f => new { id = f.Id, path = f.Path, time = Ms(f.Write) }).ToList() }).ToList() };
             }
             if (kind == "dev")
-                return new { total = x.Dev.Count, bytes = x.Dev.Sum(d => d.Dir.Size), rows = x.Dev.OrderByDescending(d => d.Dir.Size).Take(MaxRows).Select(d => new { id = d.Id, path = d.Dir.Path, kind = d.Kind, size = d.Dir.Size, time = Ms(d.Project.Newest), restore = d.Restore, measured = d.Measured, shared = d.Shared }).ToList() };
+                return new { total = x.Dev.Count, bytes = x.Dev.Sum(d => d.Dir.Size), rows = x.Dev.OrderByDescending(d => d.Dir.Size).Take(MaxRows).Select(d => new { id = d.Id, path = d.Dir.Path, kind = d.Kind, size = d.Dir.Size, time = Ms(d.Project.Newest), restore = d.Restore, sure = Sure(d), project = d.Project.Path, psize = d.Project.Size, files = d.Dir.Files, measured = d.Measured, shared = d.Shared }).ToList() };
             if (kind == "empty")
             {
                 List<Node> l = Scanner.Empty(x);

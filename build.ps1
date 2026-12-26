@@ -9,10 +9,10 @@ $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 if (-not (Test-Path $csc)) { throw 'Khong thay csc.exe cua .NET Framework 4.x (64-bit)' }
 $out = Join-Path $here 'bin'
 New-Item -ItemType Directory -Force $out | Out-Null
-$core = 'Native', 'Guard', 'Junk', 'Scanner', 'Index', 'Windows', 'Update' | ForEach-Object { Join-Path $here "src\$_.cs" }
+$core = 'Native', 'Guard', 'Junk', 'Scanner', 'Index', 'Windows', 'Update', 'Media', 'Move' | ForEach-Object { Join-Path $here "src\$_.cs" }
 
 if ($Test) {
-  & $csc /nologo /codepage:65001 /utf8output /platform:x64 /warnaserror+ /reference:System.Web.Extensions.dll "/out:$out\tests.exe" $core "$here\tests\Tests.cs"
+  & $csc /nologo /codepage:65001 /utf8output /platform:x64 /warnaserror+ /reference:System.Web.Extensions.dll /reference:System.Drawing.dll "/out:$out\tests.exe" $core "$here\tests\Tests.cs"
   if ($LASTEXITCODE -ne 0) { throw "csc loi ($LASTEXITCODE)" }
   [Console]::OutputEncoding = [Text.Encoding]::UTF8
   & "$out\tests.exe" $out

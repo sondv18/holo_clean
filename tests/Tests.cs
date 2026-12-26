@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Kiểm thử lõi trên một "máy giả" trong thư mục riêng. Không bao giờ dọn máy thật.
 using System;
+using System.Threading;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
@@ -67,7 +68,7 @@ namespace HoloClean
             // Đặt trên thư mục build, không đặt trong Temp thật
             W = Path.Combine(Path.GetFullPath(a[0]), "may-gia-" + Process.GetCurrentProcess().Id);
             Directory.CreateDirectory(W);
-            foreach (Action t in new Action[] { GuardRules, JunkClean, JunkBusyAndExcluded, ScanAndRemove, DupSafety, ListBatch, RealSize, SavedIndex, HashMemory, StartupToggle, SplitCommand, UpdateRules })
+            foreach (Action t in new Action[] { GuardRules, JunkClean, JunkBusyAndExcluded, ScanAndRemove, WebRoot, MoveData, DupSafety, ListBatch, RealSize, SavedIndex, HashMemory, KeepAccessTime, StartupToggle, SplitCommand, UpdateRules, MediaPreview })
             {
                 Console.WriteLine(t.Method.Name);
                 try { t(); }
@@ -180,8 +181,20 @@ namespace HoloClean
             Directory.CreateDirectory(W + @"\D1\rong\ben-trong"); Directory.CreateDirectory(W + @"\D1\web\storage");
             Junction(W + @"\D1\vong", W + @"\D1");
 
-            Scanner sc = new Scanner(g);
-            ScanIndex ix = sc.Scan(new string[] { W }, new Job());
+            Scanner sc = new Scanner(g); sc.LargeMin = M; sc.OldMin = M;
+            // Bấm Tạm dừng giữa lúc quét: đứng yên, không mất gì, bấm tiếp thì ra đủ kết quả
+            Job hold = new Job(); int reports = 0; bool still = false;
+            hold.Progress = delegate { if (Interlocked.Increment(ref reports) == 1) hold.Paused = true; };
+            ScanIndex ix = null;
+            Thread run = new Thread(delegate() { ix = sc.Scan(new string[] { W }, hold); }); run.Start();
+            still = !run.Join(700) && hold.Paused; hold.Paused = false; run.Join();
+            Is(still && ix != null, "tạm dừng rồi quét tiếp");
+            Job quit = new Job(); quit.Paused = true; ScanIndex none = ix;
+            Thread halt = new Thread(delegate() { none = new Scanner(g).Scan(new string[] { W }, quit); }); halt.Start(); Thread.Sleep(150); quit.Cancel = true;
+            Is(halt.Join(3000) && none == null, "đang tạm dừng vẫn hủy được");
+            Is(sc.Live.Large == Scanner.Large(ix, M).Count && sc.Live.LargeBytes == Scanner.Large(ix, M).Sum(f => f.Disk) && sc.Live.Large > 0, "số tệp lớn đếm dần khớp danh sách cuối");
+            Is(sc.Live.Old == Scanner.Old(ix, 6, M).Count && sc.Live.OldBytes == Scanner.Old(ix, 6, M).Sum(f => f.Disk) && sc.Live.Old > 0, "số tệp cũ đếm dần khớp danh sách cuối");
+            Is(sc.Live.Dev == ix.Dev.Count && sc.Live.Empty > 0, "đếm dần thư mục dự án và thư mục rỗng");
             long real = Directory.GetFiles(W + @"\D1\Phim").Sum(f => new FileInfo(f).Length);
             Is(ix.Find(W + @"\D1\Phim").Size == real, "dung lượng thư mục");
             Is(ix.Find(W + @"\D1\vong") == null, "không đi vào junction vòng");
@@ -222,6 +235,61 @@ namespace HoloClean
             Is(r.Files == 1 && !Directory.Exists(W + @"\D1\rong"), "xóa thư mục rỗng");
             r = rm.DevDirs(ix, new int[] { ix.Dev[0].Id }, new Job());
             Is(r.Files == 1 && !Directory.Exists(W + @"\D1\web\node_modules") && File.Exists(W + @"\D1\web\package.json") && File.Exists(stray), "xóa node_modules");
+        }
+
+        class FakeWhere : IWhere
+        {
+            public Dictionary<string, string> E = new Dictionary<string, string>(), D = new Dictionary<string, string>(); public bool Refuse;
+            public string GetEnv(string n) { return E.ContainsKey(n) ? E[n] : null; }
+            public void SetEnv(string n, string v) { if (Refuse) return; if (v == null) E.Remove(n); else E[n] = v; }
+            public string GetFolder(string id) { return D.ContainsKey(id) ? D[id] : null; }
+            public void SetFolder(string id, string p) { D[id] = p; }
+        }
+        static void MoveData()
+        {
+            Places p = Fake(); FakeWhere w = new FakeWhere(); FakeTrash tr = new FakeTrash(); List<MoveJob> jobs = new List<MoveJob>(); int saves = 0; bool busy = false;
+            Mover m = new Mover(p, w, tr, jobs, delegate { saves++; }); m.Running = delegate { return busy; };
+            string npm = p.Local + @"\npm-cache"; F(@"Users\An\AppData\Local\npm-cache\a\1.bin", 3000, 5, 1); F(@"Users\An\AppData\Local\npm-cache\b.bin", 70, 9, 2); Directory.CreateDirectory(npm + @"\rong");
+            MoveRule r = m.Rule("npm"); string to = W + @"\OD\HOLOData\Developer\npm-cache"; long big = 1L << 40;
+            Is(Mover.TargetIn(W + @"\OD\", r) == to && m.PathOf(r) == npm && m.WhyNot(r) == null, "vị trí mặc định và nơi đến");
+            Func<Action, bool> no = delegate(Action a) { try { a(); return false; } catch (UserError) { return true; } };
+            Is(no(delegate { m.Run(r, npm, to, 1000, new Job()); }) && !Directory.Exists(to) && jobs.Count == 0, "ổ đích thiếu chỗ thì không chép");
+            Job stop = new Job(); stop.Progress = delegate { stop.Cancel = true; };
+            Is(m.Run(r, npm, to, big, stop) == null && !Directory.Exists(to) && File.Exists(npm + @"\b.bin") && w.E.Count == 0 && m.JobOf("npm") == null, "hủy giữa chừng thì bỏ bản sao, bản gốc nguyên");
+            using (File.Open(npm + @"\b.bin", FileMode.Open, FileAccess.Read, FileShare.Read))
+                Is(no(delegate { m.Run(r, npm, to, big, new Job()); }) && File.Exists(npm + @"\a\1.bin") && !Directory.Exists(to) && w.E.Count == 0, "đang bị giữ thì không đổi vị trí");
+            w.Refuse = true; Is(no(delegate { m.Run(r, npm, to, big, new Job()); }) && Directory.Exists(npm) && !Directory.Exists(npm + Mover.Old) && !Directory.Exists(to), "không lưu được vị trí mới thì trả lại như cũ"); w.Refuse = false;
+            MoveJob j = m.Run(r, npm, to, big, new Job());
+            Is(j.State == "moved" && w.E["npm_config_cache"] == to && File.ReadAllBytes(to + @"\a\1.bin").SequenceEqual(File.ReadAllBytes(npm + Mover.Old + @"\a\1.bin")) && Directory.Exists(to + @"\rong") && !Directory.Exists(npm) && m.WhyNot(r) != null, "chuyển cache, giữ bản cũ");
+            busy = true; Is(no(delegate { m.Move("gradle", @"Q:\", new Job()); }), "phần mềm đang chạy thì không chuyển"); busy = false;
+            m.Undo("npm"); Is(Directory.Exists(npm) && !w.E.ContainsKey("npm_config_cache") && Directory.Exists(to) && m.WhyNot(r) == null && Mover.TargetIn(W + @"\OD", r) == to + "-2", "quay lại vị trí cũ, lần sau không ghi đè");
+            to += "-2"; m.Run(r, npm, to, big, new Job()); string extra = npm + Mover.Old + @"\moi.txt"; File.WriteAllText(extra, "x");
+            Is(no(delegate { m.CleanOld("npm", new Job()); }) && File.Exists(extra), "bản cũ có tệp mới thì không xóa"); File.Delete(extra);
+            string keep = m.JobOf("npm").Backup; m.JobOf("npm").Backup = p.Profile + @"\Documents"; Is(no(delegate { m.CleanOld("npm", new Job()); }) && Directory.Exists(p.Profile + @"\Documents"), "file lưu bị sửa đường dẫn thì không xóa"); m.JobOf("npm").Backup = keep;
+            CleanResult cr = m.CleanOld("npm", new Job());
+            Is(cr.Bytes == m.JobOf("npm").Bytes && !Directory.Exists(npm + Mover.Old) && File.Exists(to + @"\b.bin") && m.JobOf("npm").State == "cleaned" && no(delegate { m.Undo("npm"); }), "xóa bản cũ, bản mới còn đủ");
+
+            Directory.CreateDirectory(p.Profile + @"\.gradle"); MoveRule d = m.Rule("downloads"); w.D[d.Folder] = d.Default; string f1 = F(@"Users\An\Downloads\phim.mkv", 5000, 300, 3); string dt = W + @"\OD\HOLOData\Personal\Downloads";
+            m.Run(d, d.Default, dt, big, new Job()); Is(w.D[d.Folder] == dt && File.Exists(f1) && File.GetLastWriteTimeUtc(dt + @"\phim.mkv") == File.GetLastWriteTimeUtc(f1), "chuyển thư mục Windows, giữ ngày sửa");
+            m.CleanOld("downloads", new Job()); Is(tr.Sent.Count == 1 && tr.Sent[0] == d.Default, "bản cũ của thư mục cá nhân vào Thùng rác");
+            w.D[m.Rule("documents").Folder] = p.Profile + @"\OneDrive\Documents"; Is(m.WhyNot(m.Rule("documents")) != null && m.WhyNot(m.Rule("zalo")) != null, "thư mục trong OneDrive và mục chỉ hướng dẫn thì không tự chuyển");
+
+            // App bị tắt giữa lúc đổi vị trí: bản gốc đã đổi tên, biến đã đặt
+            string pip = m.Rule("pip").Default, pt = W + @"\OD\HOLOData\Developer\pip-cache"; F(@"Users\An\AppData\Local\pip\cache\x", 10, 1, 1); Directory.CreateDirectory(pt); Directory.Move(pip, pip + Mover.Old); w.E["PIP_CACHE_DIR"] = pt;
+            jobs.Add(new MoveJob { Rule = "pip", From = pip, To = pt, Backup = pip + Mover.Old, State = "switching" }); m.Recover(m.JobOf("pip"));
+            Is(File.Exists(pip + @"\x") && !Directory.Exists(pt) && !w.E.ContainsKey("PIP_CACHE_DIR") && saves > 5, "khôi phục sau khi app bị tắt giữa chừng");
+            Guard g = new Guard(p);
+            Is(g.IsAppArea(@"D:\HOLOData\Developer\gradle\a") && g.IsAppArea(@"D:\HOLOData\Personal\Downloads") && !g.IsAppArea(@"D:\HOLOData\Personal\Downloads\a.zip") && g.IsWebRoot(@"D:\HOLOData\Personal\Downloads"), "không dọn nhầm dữ liệu đã chuyển");
+        }
+
+        static void WebRoot()
+        {
+            Places p = Fake(); p.InstallDirs.Add(W + @"\Xm"); Guard g = new Guard(p);
+            F(@"Xm\htdocs\shop\composer.lock", 10, 1, 1); F(@"Xm\htdocs\shop\vendor\a\b.php", 5000, 1, 1); F(@"Xm\php\composer.lock", 10, 1, 1); F(@"Xm\php\vendor\a.php", 10, 1, 1);
+            F(@"Xm\htdocs\Zalo Data\composer.lock", 10, 1, 1); F(@"Xm\htdocs\Zalo Data\vendor\a.php", 10, 1, 1);
+            ScanIndex ix = new Scanner(g).Scan(new string[] { W + @"\Xm" }, new Job());
+            Is(ix.Dev.Count == 1 && ix.Dev[0].Dir.Path == W + @"\Xm\htdocs\shop\vendor", "dự án trong htdocs của XAMPP được nhận ra, phần còn lại của XAMPP vẫn khóa");
+            Is(g.WhyNotTrash(W + @"\Xm\htdocs\shop\vendor") == null && g.WhyNotTrash(W + @"\Xm\php\vendor") != null && g.WhyNotTrash(W + @"\Xm\htdocs") != null, "chỉ mục con của htdocs được phép xóa");
         }
 
         static void DupSafety()
@@ -310,6 +378,21 @@ namespace HoloClean
             Is(IndexFile.Load(new MemoryStream(raw.Take(raw.Length / 2).ToArray())) == null && IndexFile.Load(new MemoryStream(new byte[50])) == null && IndexFile.Load(new MemoryStream()) == null, "file lưu bị hỏng thì bỏ qua");
         }
 
+        static void KeepAccessTime()
+        {
+            string a = F(@"giomo\1.bin", 1 << 20, 9, 7), b = F(@"giomo\2.bin", 1 << 20, 9, 7);
+            DateTime old = new DateTime(2023, 3, 4, 5, 6, 7, DateTimeKind.Utc);
+            foreach (string f in new string[] { a, b }) File.SetLastAccessTimeUtc(f, old);
+            long[] before = Fs.Times(a);
+            Scanner sc = new Scanner(new Guard(Fake()));
+            ScanIndex ix = sc.Scan(new string[] { W + @"\giomo" }, new Job());
+            Is(Scanner.Duplicates(ix, 1 << 20, new Job(), new HashCache()).Count == 1 && File.GetLastAccessTimeUtc(a) == old && File.GetLastAccessTimeUtc(b) == old, "so trùng không đổi lần mở cuối");
+            File.SetLastAccessTimeUtc(a, DateTime.UtcNow); long[] t = Fs.Times(a); t[0] = before[0]; Fs.KeepAccess(a, t);
+            Is(File.GetLastAccessTimeUtc(a) == old && Fs.Times(a)[2] == t[2], "trả lại lần mở cuối, giữ nguyên ChangeTime");
+            File.WriteAllText(a, "moi"); DateTime w = File.GetLastAccessTimeUtc(a); Fs.KeepAccess(a, t);
+            Is(File.GetLastAccessTimeUtc(a) == w, "tệp vừa bị sửa thì không động vào");
+        }
+
         static void HashMemory()
         {
             int M = 1 << 20; string a = F(@"bam\1.bin", M, 9, 7), b = F(@"bam\2.bin", M, 9, 7), c = F(@"bam\3.bin", M, 9, 7);
@@ -340,8 +423,32 @@ namespace HoloClean
                 s.Set("user|Zalo", true); Is(s.List()[0].Enabled, "bật lại");
                 bool threw = false; try { s.Set("user|KhongCo", false); } catch (UserError) { threw = true; }
                 Is(threw, "mục lạ thì báo lỗi");
+                string me = Process.GetCurrentProcess().MainModule.FileName, added = s.Add(me);
+                Is(s.List().Count == 2 && Startup.ExeOf(s.List().Find(delegate(StartItem x) { return x.Name == added; }).Command) == me, "thêm chương trình");
+                threw = false; try { s.Add(me); } catch (UserError) { threw = true; } Is(threw, "không thêm trùng");
+                threw = false; try { s.Remove(added, "lenh khac"); } catch (UserError) { threw = true; } Is(threw && s.List().Count == 2, "lệnh đã đổi thì không bỏ");
+                s.Remove(added, "\"" + me + "\""); Is(s.List().Count == 1 && s.List()[0].Name == "Zalo", "bỏ đúng mục đã thêm");
+                List<StartItem> d = new List<StartItem> { new StartItem { Name = "A", Command = "\"" + me + "\" /x" }, new StartItem { Name = "SecurityHealth", Command = Environment.SystemDirectory + @"\notepad.exe" }, new StartItem { Name = "Mat", Command = "\"C:\\Khong co\\cap updater.exe\" -a" } };
+                Startup.Describe(d);
+                Is(d[0].Memory > 0 && d[0].Advice == "off" && d[1].Kind == "system" && d[1].Advice == "keep" && d[2].Gone && d[2].Advice == "gone" && d[2].Kind == "update", "loại, khuyến nghị và bộ nhớ của mục khởi động");
             }
             finally { Registry.CurrentUser.DeleteSubKeyTree(k, false); }
+        }
+
+        static void MediaPreview()
+        {
+            Is(Media.Kind("A.JPG") == "image" && Media.Kind("a.b.mp4") == "video" && Media.Kind("x.mp3") == "audio" && Media.Kind("x.docx") == "doc" && Media.Kind("x.zip") == "zip" && Media.Kind("khong-duoi") == "other" && Media.Kind("") == "other", "phân loại tệp");
+            Is(Media.CanPlay("a.mp4") && Media.CanPlay("a.JPG") && !Media.CanPlay("a.exe") && !Media.CanPlay("a.mp4.exe") && !Media.CanPlay("a.bat") && !Media.CanPlay("a.docx") && !Media.CanPlay("a.lnk"), "nút Phát chỉ mở ảnh, video, nhạc");
+            string dir = W + @"\xemtruoc"; Directory.CreateDirectory(dir); string png = Path.Combine(dir, "ảnh thử.png"), bad = Path.Combine(dir, "hong.jpg"), txt = Path.Combine(dir, "a.txt");
+            using (System.Drawing.Bitmap b = new System.Drawing.Bitmap(640, 360)) { using (System.Drawing.Graphics g = System.Drawing.Graphics.FromImage(b)) g.Clear(System.Drawing.Color.Orange); b.Save(png, System.Drawing.Imaging.ImageFormat.Png); }
+            File.WriteAllText(bad, "khong phai anh"); File.WriteAllText(txt, "x"); DateTime w = File.GetLastWriteTimeUtc(png);
+            MediaInfo ok = null, no = null, no2 = null, no3 = null;
+            Thread s = new Thread(delegate() { ok = Media.Read(png, 120); no = Media.Read(bad, 120); no2 = Media.Read(Path.Combine(dir, "mat.jpg"), 120); no3 = Media.Read(txt, 120); });
+            s.SetApartmentState(ApartmentState.STA); s.Start(); s.Join();
+            Is(ok.W == 640 && ok.H == 360, "kích thước ảnh");
+            Is(ok.Img != null && ok.Img.StartsWith("data:image/jpeg;base64,"), "ảnh xem trước");
+            Is(no.Img == null && no.W == 0 && no2.Img == null && no3.Img == null, "tệp hỏng, mất hoặc không phải ảnh thì để trống");
+            Is(File.GetLastWriteTimeUtc(png) == w, "xem trước không sửa tệp");
         }
 
         static void UpdateRules()
@@ -380,6 +487,16 @@ namespace HoloClean
             Is(Apps.Split(@"C:\Program Files\My App\un.exe /x", ex, out e, out a) && e.EndsWith("un.exe") && a == "/x", "thiếu nháy");
             Is(Apps.Split("MsiExec.exe /X{ABC}", ex, out e, out a) && a == "/X{ABC}", "msi");
             Is(!Apps.Split(@"C:\Khong\co.exe", ex, out e, out a), "không tồn tại");
+            Is(Apps.IsSystem("Microsoft Visual C++ 2012 Redistributable (x64) - 11.0", "Microsoft Corporation") && Apps.IsSystem("Realtek High Definition Audio Driver", "Realtek Semiconductor Corp.") && Apps.IsSystem("Update for x64-based Windows Systems (KB1)", "Microsoft Corporation")
+                && !Apps.IsSystem("Microsoft Edge", "Microsoft Corporation") && !Apps.IsSystem("Microsoft Visual Studio Code (User)", "Microsoft Corporation") && !Apps.IsSystem("Driver Booster", "IObit"), "nhận ra thành phần hệ thống");
+            int ii; Is(Apps.IconPath("\"C:\\A b\\x.exe\",-101", out ii) == @"C:\A b\x.exe" && ii == -101 && Apps.IconPath(@"D:\x/y.ico", out ii) == @"D:\x\y.ico" && ii == 0, "tách đường dẫn icon");
+            AppItem p1 = new AppItem { Name = "Bo A", Folder = @"C:\P\Hang" }, p2 = new AppItem { Name = "Bo B 2018", Folder = @"C:\P\Hang\B" }, p3 = new AppItem { Name = "Khac", Folder = "" };
+            DateTime d1 = new DateTime(2024, 1, 2), d2 = new DateTime(2025, 1, 2); Func<string, DateTime, KeyValuePair<string, DateTime>> kv = delegate(string s, DateTime d) { return new KeyValuePair<string, DateTime>(s, d); };
+            Apps.LastUse(new List<AppItem> { p1, p2, p3 }, new List<KeyValuePair<string, DateTime>> { kv(@"C:\P\Hang\B\b.exe", d1), kv(@"C:\P\Hang\B\unins000.exe", d2), kv(@"C:\P\HangKhac\z.exe", d2), kv(@"{X}\Bo A.lnk", d2) });
+            AppItem q1 = new AppItem { Name = "Microsoft Visual Studio Code (User)", Folder = "" }, q2 = new AppItem { Name = "Redis on Windows", Folder = "" }, q3 = new AppItem { Name = "Cap", Folder = @"C:\U\Cap" };
+            Apps.LastUse(new List<AppItem> { q1, q2, q3 }, new List<KeyValuePair<string, DateTime>> { kv("Microsoft.VisualStudioCode", d1), kv("Microsoft.Windows.ControlPanel", d2), kv("c:.u.cap.8.5.cap.exe", d1) });
+            Is(q1.Used == d1 && q2.Used == DateTime.MinValue && q3.Used == d1, "khớp theo tên riêng của ứng dụng");
+            Is(p2.Used == d1 && p1.Used == d2 && p3.Used == DateTime.MinValue && Apps.Rot13("Puebzr") == "Chrome", "lần dùng cuối gắn đúng ứng dụng, không tính trình gỡ");
             F(@"Tools\CoNgay\un.exe", 5, 1, 1); string dir = W + @"\Tools\CoNgay"; DateTime day = new DateTime(2025, 3, 4, 12, 0, 0, DateTimeKind.Local);
             Directory.SetCreationTime(dir, day);
             Is(Apps.GuessDate(dir, "") == "20250304" && Apps.GuessDate("", "\"" + dir + "\\un.exe\" /S") == "20250304", "đoán ngày cài từ thư mục");

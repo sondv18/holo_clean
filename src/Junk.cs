@@ -9,7 +9,9 @@ namespace HoloClean
 {
     public class Job
     {
-        public volatile bool Cancel;
+        public volatile bool Cancel, Paused;
+        /// <summary>Đứng chờ khi người dùng bấm Tạm dừng; bấm Hủy thì đi tiếp để thoát.</summary>
+        public void Rest() { while (Paused && !Cancel) System.Threading.Thread.Sleep(50); }
         public Action<object> Progress = delegate { };
         DateTime _last;
         public void Report(Func<object> make)
@@ -51,6 +53,7 @@ namespace HoloClean
 
         public Junk(Places p, Guard g) { _p = p; _g = g; }
 
+        public static bool Runs(string name) { return IsRunning(name); }
         static bool IsRunning(string name)
         {
             Process[] ps = Process.GetProcessesByName(name);

@@ -30,6 +30,7 @@ src/Junk.cs      danh mục cache được xóa thẳng
 src/Scanner.cs   quét ổ, tìm trùng, đưa vào Thùng rác
 src/Index.cs     lưu kết quả quét và mã SHA-256 trên máy
 src/Windows.cs   ứng dụng đã cài, chương trình khởi động
+src/Move.cs      chuyển dữ liệu ứng dụng sang ổ khác, giữ bản cũ, hoàn tác
 src/Update.cs    hỏi và tải bản mới từ GitHub, chỗ duy nhất gọi ra Internet
 src/Bridge.cs    cầu nối với giao diện, cài đặt, lịch sử
 src/App.cs       cửa sổ + WebView2

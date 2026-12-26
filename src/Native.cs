@@ -145,6 +145,42 @@ namespace HoloClean
             e.IsSystem = (attr & A_SYSTEM) != 0;
         }
 
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        static extern bool SetFileInformationByHandle(SafeFileHandle h, int kind, IntPtr buf, int size);
+
+        // Có ổ đĩa mà chỉ cần đọc nội dung là Windows ghi "vừa mở". Không trả lại thì tệp app vừa xem trước hay so trùng
+        // sẽ biến mất khỏi danh sách lâu không dùng.
+        /// <summary>Lần mở cuối, ngày sửa, ChangeTime trước khi đọc; null nếu không biết.</summary>
+        public static long[] Times(string path)
+        {
+            using (SafeFileHandle h = CreateFileW(Long(path), 0x80, 7, IntPtr.Zero, 3, 0, IntPtr.Zero)) return h.IsInvalid ? null : Times(h);
+        }
+        static long[] Times(SafeFileHandle h)
+        {
+            IntPtr b = Marshal.AllocHGlobal(40);
+            try { return GetFileInformationByHandleEx(h, 0, b, 40) ? new long[] { Marshal.ReadInt64(b, 8), Marshal.ReadInt64(b, 16), Marshal.ReadInt64(b, 24) } : null; }
+            finally { Marshal.FreeHGlobal(b); }
+        }
+        /// <summary>Trả lại lần mở cuối sau khi app đọc xong. Tệp vừa bị nơi khác sửa thì để nguyên.</summary>
+        public static void KeepAccess(string path, long[] old)
+        {
+            if (old == null) return;
+            using (SafeFileHandle h = CreateFileW(Long(path), 0x180, 7, IntPtr.Zero, 3, 0, IntPtr.Zero))
+            {
+                long[] now = h.IsInvalid ? null : Times(h);
+                if (now == null || now[0] == old[0] || now[1] != old[1] || now[2] != old[2]) return;
+                IntPtr b = Marshal.AllocHGlobal(40);
+                try
+                {
+                    for (int i = 0; i < 40; i += 8) Marshal.WriteInt64(b, i, 0); // 0: giữ nguyên mục đó
+                    Marshal.WriteInt64(b, 8, old[0]); Marshal.WriteInt64(b, 24, old[2]);
+                    SetFileInformationByHandle(h, 0, b, 40);
+                }
+                finally { Marshal.FreeHGlobal(b); }
+            }
+        }
+
         /// <summary>ChangeTime hiện tại của file đang mở; 0 nếu không biết.</summary>
         public static long ChangeTime(SafeFileHandle h)
         {
@@ -262,7 +298,7 @@ namespace HoloClean
     public class Disk
     {
         public string Key;   // hai ổ đĩa cùng Key là chung một ổ cứng
-        public bool Hdd, Ntfs;
+        public bool Hdd, Ntfs, Known; // Known: Windows có cho biết là SSD hay HDD
 
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         static extern SafeFileHandle CreateFileW(string path, uint access, uint share, IntPtr sec, uint disp, uint flags, IntPtr tmpl);
@@ -283,7 +319,7 @@ namespace HoloClean
                 if (DeviceIoControl(h, 0x560000, null, 0, o, o.Length, out n, IntPtr.Zero) && n >= 12) d.Key = "disk" + BitConverter.ToInt32(o, 8); // VOLUME_GET_VOLUME_DISK_EXTENTS
                 byte[] q = new byte[12];
                 q[0] = 7; // StorageDeviceSeekPenaltyProperty
-                if (DeviceIoControl(h, 0x2D1400, q, q.Length, o, 12, out n, IntPtr.Zero) && n >= 9) d.Hdd = o[8] != 0;
+                if (DeviceIoControl(h, 0x2D1400, q, q.Length, o, 12, out n, IntPtr.Zero) && n >= 9) { d.Hdd = o[8] != 0; d.Known = true; }
             }
             return d;
         }
