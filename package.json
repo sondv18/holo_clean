@@ -1,0 +1,12 @@
+{
+  "name": "holo-clean",
+  "version": "0.1.0",
+  "private": true,
+  "description": "HOLO Clean - dọn dẹp và phân tích dung lượng máy tính Windows, miễn phí, không quảng cáo",
+  "license": "GPL-3.0-or-later",
+  "scripts": {
+    "test": "node scripts/i18n.mjs && powershell -NoProfile -ExecutionPolicy Bypass -File build.ps1 -Test",
+    "build": "powershell -NoProfile -ExecutionPolicy Bypass -File build.ps1",
+    "package": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package.ps1"
+  }
+}
