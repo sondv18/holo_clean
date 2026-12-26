@@ -17,7 +17,7 @@ namespace HoloClean
     public class Settings
     {
         public string Name = "", Lang = "vi", Mode = "system", Accent = "blue";
-        public int OldMonths = 6, LargeMb = 100, DupMb = 1, TempHours = 72, Accepted = 0, KeepScan = 1, AutoScan = 1;
+        public int OldMonths = 6, LargeMb = 100, DupMb = 1, TempHours = 72, Accepted = 0, KeepScan = 1, AutoScan = 1, UpdateCheck = 1;
         public List<string> Excluded = new List<string>(), SkipDrives = new List<string>();
     }
 
@@ -80,6 +80,13 @@ namespace HoloClean
         ScanIndex _ix;
         List<AppItem> _apps;
         HashCache _hash;
+        Release _ready;
+        /// <summary>Bộ cài đã tải và kiểm tra, sẽ được mở sau khi cửa sổ đóng hẳn.</summary>
+        public static string SetupFile, SetupSha;
+        static string Version { get { return Assembly.GetExecutingAssembly().GetName().Version.ToString(3); } }
+        static string UpdateDir { get { return Path.Combine(Store.Dir, "updates"); } }
+        static bool CanInstall { get { return Updater.Installed(AppDomain.CurrentDomain.BaseDirectory); } }
+        public class LastCheck { public long Time; public string Latest = ""; }
         // Hai làn việc chạy song song được: "index" (quét, đo, tìm trùng, đưa vào Thùng rác) và "junk" (rác, cache)
         readonly Dictionary<string, Job> _jobs = new Dictionary<string, Job>();
         volatile string _deleting;
@@ -94,6 +101,7 @@ namespace HoloClean
             _junk = new Junk(_places, _guard);
             _trash.Owner = form.Handle;
             LoadInstallDirs();
+            Updater.CleanUp(UpdateDir);
             Apply();
         }
 
@@ -230,8 +238,39 @@ namespace HoloClean
             switch (method)
             {
                 case "init":
-                    return new { version = Assembly.GetExecutingAssembly().GetName().Version.ToString(3), user = Environment.UserName, settings = _set, terms = TermsVersion, drives = Drives(), summary = _ix != null ? Summary() : LastSummary() };
+                    return new { version = Version, user = Environment.UserName, settings = _set, terms = TermsVersion, drives = Drives(), summary = _ix != null ? Summary() : LastSummary() };
                 case "drives": return Drives();
+                case "updateCheck":
+                    {
+                        // Tự hỏi nhiều nhất mỗi ngày một lần, và chỉ sau khi người dùng đã đồng ý điều khoản
+                        bool force = Str(a, "force") == "True";
+                        LastCheck last = Store.Load<LastCheck>("update.json");
+                        if (!force && (_set.UpdateCheck == 0 || _set.Accepted < TermsVersion)) return null;
+                        long now = Ms(DateTime.UtcNow);
+                        if (force || now - last.Time > 86400000L || last.Time > now)
+                        {
+                            try { last.Latest = Updater.Latest().Version; }
+                            catch (UserError) { if (force) throw; return null; } // mất mạng thì im lặng, lần mở sau hỏi lại
+                            last.Time = now;
+                            Store.Save("update.json", last);
+                        }
+                        return new { latest = last.Latest, newer = Updater.Newer(last.Latest, Version), canInstall = CanInstall };
+                    }
+                case "updateStart":
+                    return Exclusive<object>("update", false, delegate(Job j)
+                    {
+                        if (!CanInstall) throw new UserError("Bản đang chạy không tự cập nhật được. Hãy tải bộ cài từ trang phát hành.");
+                        Release r = Updater.Latest();
+                        if (!r.HasSetup || !Updater.Newer(r.Version, Version)) throw new UserError("Chưa có bộ cài mới để cập nhật.");
+                        _ready = Updater.Download(r, UpdateDir, j) == null ? null : r;
+                        return _ready != null;
+                    });
+                case "updateInstall":
+                    if (_ready == null) throw new UserError("Bản mới chưa tải xong.");
+                    lock (_jobs) if (_deleting != null) throw new UserError("Đang dọn dở, hãy chờ xong rồi mới cập nhật.");
+                    SetupSha = _ready.Sha256; SetupFile = Path.Combine(UpdateDir, _ready.Name);
+                    _form.BeginInvoke((MethodInvoker)delegate { _form.Close(); });
+                    return true;
                 case "accept": _set.Accepted = TermsVersion; Store.Save("settings.json", _set); return true;
                 case "save": return Save(a);
                 case "pickFolder": return PickFolder();
@@ -463,6 +502,7 @@ namespace HoloClean
                 case "taskmgr": target = "taskmgr.exe"; break;
                 case "bin": target = "shell:RecycleBinFolder"; break;
                 case "data": target = Store.Dir; break;
+                case "release": target = Updater.Page; break;
                 case "source": target = "https://github.com/sondv18/holo_clean"; break;
                 default: throw new UserError("Lệnh không hợp lệ");
             }

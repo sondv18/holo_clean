@@ -67,7 +67,7 @@ namespace HoloClean
             // Đặt trên thư mục build, không đặt trong Temp thật
             W = Path.Combine(Path.GetFullPath(a[0]), "may-gia-" + Process.GetCurrentProcess().Id);
             Directory.CreateDirectory(W);
-            foreach (Action t in new Action[] { GuardRules, JunkClean, JunkBusyAndExcluded, ScanAndRemove, DupSafety, ListBatch, RealSize, SavedIndex, HashMemory, StartupToggle, SplitCommand })
+            foreach (Action t in new Action[] { GuardRules, JunkClean, JunkBusyAndExcluded, ScanAndRemove, DupSafety, ListBatch, RealSize, SavedIndex, HashMemory, StartupToggle, SplitCommand, UpdateRules })
             {
                 Console.WriteLine(t.Method.Name);
                 try { t(); }
@@ -342,6 +342,35 @@ namespace HoloClean
                 Is(threw, "mục lạ thì báo lỗi");
             }
             finally { Registry.CurrentUser.DeleteSubKeyTree(k, false); }
+        }
+
+        static void UpdateRules()
+        {
+            Is(Updater.Newer("0.10.0", "0.9.9") && !Updater.Newer("0.3.0", "0.3.0") && !Updater.Newer("0.2.9", "0.3.0") && !Updater.Newer("1.0", "0.3.0") && !Updater.Newer("9.9.9-x", "0.3.0"), "so phiên bản");
+            byte[] exe = File.ReadAllBytes(Path.Combine(Environment.SystemDirectory, "where.exe")); string sha;
+            using (System.Security.Cryptography.SHA256 h = System.Security.Cryptography.SHA256.Create()) sha = BitConverter.ToString(h.ComputeHash(exe)).Replace("-", "");
+            string u = "https://github.com/sondv18/holo_clean/releases/download/v9.1.0/CleanHoloAI-9.1.0-Setup.exe";
+            string good = "{\"tag_name\":\"v9.1.0\",\"draft\":false,\"assets\":[{\"name\":\"x.zip\"},{\"name\":\"CleanHoloAI-9.1.0-Setup.exe\",\"size\":" + exe.Length + ",\"digest\":\"sha256:" + sha + "\",\"browser_download_url\":\"" + u + "\"}]}";
+            Release o = Updater.Parse(good);
+            Is(o != null && o.HasSetup && o.Version == "9.1.0" && o.Url == u && o.Size == exe.Length, "đọc bản phát hành");
+            foreach (string s in new string[] { good.Replace("sondv18/holo_clean/releases/download", "nguoi-la/x/releases/download"), good.Replace("https://github.com", "http://github.com"), good.Replace("sha256:", "md5:"), good.Replace("\"size\":" + exe.Length, "\"size\":999999999999") })
+                Is(!Updater.Parse(s).HasSetup, "không nhận bộ cài lạ: " + s.Substring(0, 60));
+            foreach (string s in new string[] { "", "[]", "<html>", good.Replace("v9.1.0\",\"draft", "v9.1.0/../x\",\"draft"), good.Replace("\"draft\":false", "\"draft\":true") }) Is(Updater.Parse(s) == null, "dữ liệu phát hành không hợp lệ");
+
+            string dir = W + @"\capnhat"; Directory.CreateDirectory(dir); string f = Path.Combine(dir, o.Name);
+            Is(Updater.Receive(new MemoryStream(exe), o, f, new Job()) && File.Exists(f), "nhận đúng file");
+            Is(Updater.Launch(f, o.Sha256), "mở được bộ cài đúng mã");
+            for (int k = 0; k < 40 && File.Exists(f); k++) { try { File.Delete(f); } catch (Exception) { System.Threading.Thread.Sleep(100); } }
+            byte[] bad = (byte[])exe.Clone(); bad[bad.Length / 2] ^= 1;
+            foreach (byte[] b in new byte[][] { bad, exe.Take(exe.Length - 1).ToArray(), exe.Concat(new byte[200000]).ToArray() })
+            {
+                bool threw = false; try { Updater.Receive(new MemoryStream(b), o, f, new Job()); } catch (UserError) { threw = true; }
+                Is(threw && !File.Exists(f), "file tải sai thì báo lỗi và xóa");
+            }
+            Job stop = new Job(); stop.Cancel = true; Is(!Updater.Receive(new MemoryStream(exe), o, f, stop) && !File.Exists(f), "bấm Dừng thì xóa phần đã tải");
+            File.WriteAllBytes(f, bad); Is(!Updater.Launch(f, o.Sha256), "file bị thay sau khi tải thì không mở");
+            string keep = Path.Combine(dir, "khac.txt"); File.WriteAllText(keep, "x"); Updater.CleanUp(dir); Is(!File.Exists(f) && File.Exists(keep), "chỉ dọn bộ cài cũ");
+            Is(!Updater.Installed(dir), "bản portable không tự cập nhật");
         }
 
         static void SplitCommand()

@@ -3,7 +3,7 @@
 'use strict';
 const S = {
   page: 'home', drives: [], settings: { Lang: 'vi' }, summary: null, junk: null, junkSel: new Set(), lists: {}, sel: new Set(),
-  busy: null, bg: null, more: false, menu: false, path: '', folder: null, q: '', shown: 200, sort: localStorage.getItem('cl.sort') || 'size',
+  busy: null, bg: null, up: null, upBusy: false, more: false, menu: false, path: '', folder: null, q: '', shown: 200, sort: localStorage.getItem('cl.sort') || 'size',
 };
 const $ = (q) => document.querySelector(q);
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
@@ -27,7 +27,7 @@ let seq = 0; const waits = new Map();
 const post = (method, args) => window.chrome.webview.postMessage({ method, args });
 const call = (method, args) => new Promise((ok, no) => { const id = ++seq; waits.set(id, [ok, no]); window.chrome.webview.postMessage({ id, method, args }); });
 window.chrome.webview.addEventListener('message', ({ data: m }) => {
-  if (m.ev === 'progress') { if (S.busy && S.busy.slot === m.slot) { S.busy.p = m.data; drawBusy(); } else if (S.bg && m.slot === 'index') { S.bg.p = m.data; drawBg(); } return; }
+  if (m.ev === 'progress') { if (m.slot === 'update') drawUp(m.data); else if (S.busy && S.busy.slot === m.slot) { S.busy.p = m.data; drawBusy(); } else if (S.bg && m.slot === 'index') { S.bg.p = m.data; drawBg(); } return; }
   const w = waits.get(m.id); if (!w) return; waits.delete(m.id);
   if (m.ok) w[0](m.data); else w[1](new Error(m.error));
 });
@@ -79,16 +79,20 @@ function draw() {
       <button data-act="more" aria-expanded="${S.more}">${icon('n-more')}<span>${t('Công cụ khác')}</span><i class="chev ${S.more ? 'up' : ''}"></i></button>
       ${S.more ? MORE().map(([id, name]) => `<button data-go="${id}" class="sub ${S.page === id ? 'on' : ''}"><span>${name}</span></button>`).join('') : ''}</nav>
     ${S.bg ? `<div class="bgbox"><b>${bgTitle()}</b><span class="bgp">&nbsp;</span><div class="track ind"><i></i></div><button class="link" data-act="bgCancel">${t('Dừng')}</button></div>` : ''}
-    <div class="free">${icon('crown')}<div><b>HOLO Clean</b><span>${t('Miễn phí, không quảng cáo')}</span></div></div></aside>
+    <div class="free">${icon('crown')}<div><b>HOLO Clean</b><span>${t('Miễn phí, không quảng cáo')}</span><button class="link" id="ver" data-act="checkUpdate" title="${t('Kiểm tra bản mới')}">${t('Phiên bản {v}', { v: esc(S.version || '') })}</button></div></div></aside>
   <main><div class="bar" data-win="drag"><button class="set" data-go="settings">${icon('n-settings')}${t('Cài đặt')}</button>
     <button class="win" data-win="min" aria-label="${t('Thu nhỏ')}"><svg viewBox="0 0 16 16"><path d="M1 8h14"/></svg></button>
     <button class="win" data-win="max" aria-label="${t('Phóng to')}"><svg viewBox="0 0 16 16"><rect x="1.5" y="1.5" width="13" height="13" rx="1"/></svg></button>
     <button class="win x" data-win="close" aria-label="${t('Đóng')}"><svg viewBox="0 0 16 16"><path d="M1.5 1.5l13 13m0-13l-13 13"/></svg></button></div>
-  <div class="page">${S.busy && S.busy.page === S.page ? busyView() : PAGES[S.page]()}</div></main>`;
+  ${upBar()}<div class="page">${S.busy && S.busy.page === S.page ? busyView() : PAGES[S.page]()}</div></main>`;
   drawBg();
   if (same) $('.page').scrollTop = scroll;
   if (focus) { const f = document.getElementById(focus); if (f) { f.focus(); if (f.type === 'search') f.setSelectionRange(f.value.length, f.value.length); } }
 }
+// Dải báo bản mới, ẩn được riêng từng phiên bản
+const upBar = () => (!S.up?.newer || (S.up.latest === localStorage.getItem('cl.hideup') && !S.upBusy) ? '' : `<div class="upd" role="status"><span>${S.upBusy ? `${t('Đang tải bản {v}', { v: esc(S.up.latest) })} <span id="upp"></span>` : t('Có phiên bản mới {v}.', { v: esc(S.up.latest) })}</span>
+    ${S.upBusy ? `<button class="btn sm" data-act="upCancel">${t('Dừng')}</button>` : `<button class="btn sm" data-tool="release">${S.up.canInstall ? t('Xem có gì mới') : t('Xem và tải về')}</button>${S.up.canInstall ? `<button class="btn sm pri" data-act="update">${t('Cập nhật ngay')}</button>` : ''}<button class="btn sm" data-act="upHide" aria-label="${t('Ẩn thông báo phiên bản này')}" title="${t('Ẩn thông báo phiên bản này')}">✕</button>`}</div>`);
+const drawUp = (p) => { const el = $('#upp'); if (el) el.textContent = `${size(p.done)} / ${size(p.total)}`; };
 const bgTitle = () => (S.bg.kind === 'scan' ? t('Đang quét ổ đĩa...') : t('Đang đo thư mục tự sinh...'));
 function drawBg() {
   const p = S.bg?.p; if (!p) return;
@@ -235,7 +239,8 @@ const PAGES = {
       <div class="sec"><h2>${t('Ổ đĩa cần quét')}</h2><div class="card">${S.drives.map((x) => f(`${t('Ổ')} ${esc(x.name.slice(0, 2))}${x.label ? ` (${esc(x.label)})` : ''}`, '', sw('drive', x.name, !s.SkipDrives.includes(x.name), x.name))).join('')}</div></div>
       <div class="sec"><h2>${t('Kết quả quét')}</h2><div class="card">${f(t('Lưu kết quả quét'), t('Mở lại là thấy ngay. Tệp lưu trên máy này có tên thư mục và tên các tệp lớn. Tắt đi là xóa luôn.'), sw('flag', 'KeepScan', s.KeepScan, t('Lưu kết quả quét')))}${f(t('Tự quét lại khi mở'), t('Chạy nền sau khi hiện kết quả lần trước'), sw('flag', 'AutoScan', s.AutoScan, t('Tự quét lại khi mở')))}${f(t('Xóa kết quả đã lưu'), t('Gồm danh sách thư mục, tệp và mã so sánh tệp trùng'), `<button class="btn sm" data-act="forget">${t('Xóa')}</button>`)}</div></div>
       <div class="sec"><div class="hdr"><h2>${t('Thư mục loại trừ')}</h2><button class="btn sm" data-act="exclude">${t('Thêm thư mục')}</button></div><div class="card">${s.Excluded.map((x) => `<div class="field"><span>${esc(x)}</span><button class="btn sm" data-unexclude="${esc(x)}">${t('Bỏ')}</button></div>`).join('') || `<div class="field"><small>${t('Không bao giờ xóa gì trong các thư mục này. Chưa có thư mục nào.')}</small></div>`}</div></div>
-      <div class="sec"><h2>${t('Giới thiệu và điều khoản')}</h2><div class="card">${f(t('Phần mềm tự do, giấy phép GPL-3.0'), t('Cung cấp nguyên trạng, không bảo hành. Tác giả không chịu trách nhiệm với bản do người khác sửa hoặc đóng gói lại.'), `<button class="btn sm" data-act="terms">${t('Xem điều khoản')}</button>`)}${f(t('Dữ liệu của HOLO Clean'), t('Cài đặt, lịch sử và kết quả quét nằm trên máy này. Ứng dụng không gửi gì ra Internet.'), `<button class="btn sm" data-tool="data">${t('Mở')}</button>`)}</div></div>`;
+      <div class="sec"><h2>${t('Cập nhật')}</h2><div class="card">${f(t('Phiên bản {v}', { v: esc(S.version) }), S.up?.newer ? t('Có phiên bản mới {v}.', { v: esc(S.up.latest) }) : '', `<button class="btn sm" data-act="checkUpdate">${t('Kiểm tra bản mới')}</button>`)}${f(t('Tự kiểm tra bản mới'), t('Mỗi ngày một lần khi mở ứng dụng, hỏi trang phát hành trên GitHub. Không gửi tên tệp hay kết quả quét.'), sw('flag', 'UpdateCheck', s.UpdateCheck, t('Tự kiểm tra bản mới')))}</div></div>
+      <div class="sec"><h2>${t('Giới thiệu và điều khoản')}</h2><div class="card">${f(t('Phần mềm tự do, giấy phép GPL-3.0'), t('Cung cấp nguyên trạng, không bảo hành. Tác giả không chịu trách nhiệm với bản do người khác sửa hoặc đóng gói lại.'), `<button class="btn sm" data-act="terms">${t('Xem điều khoản')}</button>`)}${f(t('Dữ liệu của HOLO Clean'), t('Cài đặt, lịch sử và kết quả quét nằm trên máy này, không gửi đi đâu.'), `<button class="btn sm" data-tool="data">${t('Mở')}</button>`)}</div></div>`;
   },
 };
 // Ứng dụng thiếu số liệu (dung lượng, ngày, nhà phát hành) luôn nằm cuối, dù xếp chiều nào
@@ -294,7 +299,7 @@ function welcome() {
   $('#modal').innerHTML = `<div class="dlg" role="dialog" aria-modal="true"><h2>${t('Chào mừng đến với HOLO Clean')}</h2><p>${t('Trước khi bắt đầu, hãy đọc và đồng ý các điều sau.')}</p>${TERMS()}<label class="ck"><input type="checkbox" id="agree">${t('Tôi đã đọc và đồng ý')}</label><div class="acts"><button class="btn" data-lang>${S.settings.Lang === 'en' ? 'Tiếng Việt' : 'English'}</button><button class="btn pri" id="start" disabled>${t('Bắt đầu')}</button></div></div>`;
   $('#agree').onchange = (e) => { $('#start').disabled = !e.target.checked; };
   $('#modal [data-lang]').onclick = async () => { await save({ Lang: S.settings.Lang === 'en' ? 'vi' : 'en' }); welcome(); };
-  $('#start').onclick = async () => { await call('accept'); S.settings.Accepted = S.terms; $('#modal').innerHTML = ''; };
+  $('#start').onclick = async () => { await call('accept'); S.settings.Accepted = S.terms; $('#modal').innerHTML = ''; checkUpdate(); };
 }
 async function report(r, toBin) {
   if (!r) return;
@@ -352,7 +357,22 @@ function theme() {
 }
 dark.addEventListener('change', theme);
 
+async function checkUpdate(force) {
+  const u = await (force ? guard(() => call('updateCheck', { force: true })) : call('updateCheck').catch(() => null));
+  if (!u) return;
+  S.up = u;
+  if (force) { localStorage.removeItem('cl.hideup'); if (!u.newer) toast(t('Bạn đang dùng bản mới nhất.')); }
+  draw();
+}
+async function update() {
+  if (!await ask(t('Cập nhật lên bản {v}?', { v: esc(S.up.latest) }), `<p>${t('HOLO Clean tải bộ cài từ trang phát hành trên GitHub, kiểm tra mã SHA-256, tự đóng rồi mở bộ cài. Cài đặt và lịch sử được giữ nguyên.')}</p>`, t('Cập nhật ngay'))) return;
+  S.upBusy = true; draw();
+  const ok = await guard(() => call('updateStart'));
+  S.upBusy = false; draw();
+  if (ok) await guard(() => call('updateInstall'));
+}
 const ACT = {
+  checkUpdate: () => checkUpdate(true), update, upCancel: () => post('cancel', { slot: 'update' }), upHide: () => { localStorage.setItem('cl.hideup', S.up.latest); draw(); },
   devMeasure: measure, bgCancel: () => post('cancel', { slot: 'index' }),
   forget: async () => { if (await guard(() => call('forget'))) toast(t('Đã xóa kết quả quét đã lưu.')); },
   more: () => { S.more = !S.more; draw(); }, menu: () => { S.menu = !S.menu; draw(); }, cancel: () => post('cancel', { slot: S.busy?.slot || '' }), scan,
@@ -416,7 +436,7 @@ document.addEventListener('dragover', (e) => e.preventDefault()); document.addEv
   if (S.summary) S.summary.live = false; // số liệu lần trước chỉ để xem, muốn xóa phải quét lại
   theme(); draw();
   if (S.settings.Accepted < i.terms) welcome();
-  junkScan();
+  junkScan(); checkUpdate();
   const seen = !!S.summary, old = await guard(() => call('loadIndex'));
   if (old && !S.bg && !S.summary?.live) { S.summary = old; await load(S.page); }
   if (seen && S.settings.AutoScan && !S.bg) scan(); // chỉ tự quét nếu người dùng đã từng quét

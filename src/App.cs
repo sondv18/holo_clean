@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Cửa sổ chính: khung không viền tiêu đề + WebView2 hiển thị giao diện nhúng sẵn trong exe.
-// Ứng dụng không mở cổng mạng nào và không gọi ra Internet.
+// Ứng dụng không mở cổng mạng nào. Chỉ src/Update.cs được gọi ra Internet, để hỏi bản mới.
 using System;
 using System.Diagnostics;
 using System.Drawing;
@@ -40,6 +40,9 @@ namespace HoloClean
                 Application.EnableVisualStyles();
                 Application.Run(new MainForm());
             }
+            // Khóa đã nhả, cửa sổ đã đóng: giờ mới mở bộ cài để nó thay được file
+            if (Bridge.SetupFile != null && !Updater.Launch(Bridge.SetupFile, Bridge.SetupSha))
+                MessageBox.Show("Không mở được bộ cài bản mới. HOLO Clean vẫn giữ nguyên bản hiện tại.\nBạn có thể tải ở " + Updater.Page, "HOLO Clean", MessageBoxButtons.OK, MessageBoxIcon.Warning);
         }
     }
 

@@ -1,6 +1,6 @@
 # HOLO Clean
 
-Dọn đúng chỗ, xóa đúng thứ. Phần mềm Windows miễn phí, không quảng cáo, chạy hoàn toàn trên máy.
+Dọn đúng chỗ, xóa đúng thứ. Phần mềm Windows miễn phí, không quảng cáo. Quét và dọn hoàn toàn trên máy; chỉ kết nối mạng để kiểm tra bản mới, tắt được trong Cài đặt.
 
 - **Dọn dẹp rác:** file tạm cũ, cache trình duyệt, báo cáo sự cố, ảnh thu nhỏ, Thùng rác.
 - **Phân tích dung lượng:** đi từng thư mục để biết chỗ nào chiếm nhiều, tính theo phần thật sự chiếm trên đĩa. Kết quả được lưu lại để lần sau mở là thấy ngay.
@@ -8,6 +8,7 @@ Dọn đúng chỗ, xóa đúng thứ. Phần mềm Windows miễn phí, không 
 - **Dọn cho lập trình:** Gradle, npm, Composer, pip, Pub, NuGet, VS Code; `node_modules`, `vendor`, `build` trong dự án cũ.
 - **Dữ liệu AI:** Hugging Face, Ollama, Whisper, PyTorch.
 - **Gỡ ứng dụng**, **quản lý khởi động**, lịch sử dọn dẹp.
+- Báo khi có bản mới, cập nhật ngay trong ứng dụng (bản cài đặt).
 - Tiếng Việt / English, sáng / tối, 5 màu chủ đạo.
 
 Yêu cầu: Windows 10/11 64-bit, Microsoft Edge WebView2 Runtime (thường có sẵn).
@@ -29,6 +30,7 @@ src/Junk.cs      danh mục cache được xóa thẳng
 src/Scanner.cs   quét ổ, tìm trùng, đưa vào Thùng rác
 src/Index.cs     lưu kết quả quét và mã SHA-256 trên máy
 src/Windows.cs   ứng dụng đã cài, chương trình khởi động
+src/Update.cs    hỏi và tải bản mới từ GitHub, chỗ duy nhất gọi ra Internet
 src/Bridge.cs    cầu nối với giao diện, cài đặt, lịch sử
 src/App.cs       cửa sổ + WebView2
 web/             giao diện (HTML/CSS/JS thuần), nhúng vào exe
