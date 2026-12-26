@@ -105,7 +105,7 @@ Section "Uninstall"
   RMDir "$INSTDIR"
   DeleteRegKey HKCU "${UNINSTKEY}"
   DeleteRegKey HKCU "Software\CleanHoloAI"
-  MessageBox MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON2 "Xóa luôn cài đặt và lịch sử dọn dẹp trong $LOCALAPPDATA\CleanHoloAI ?" IDNO keep
+  MessageBox MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON2 "Xóa luôn cài đặt và lịch sử dọn dẹp trong $LOCALAPPDATA\CleanHoloAI ?" /SD IDNO IDNO keep
     RMDir /r "$LOCALAPPDATA\CleanHoloAI"
   keep:
 SectionEnd
