@@ -10,6 +10,7 @@ Báo riêng qua GitHub Security Advisories của kho mã chính thức (tab Secu
 - **Vùng cấm** (`src/Guard.cs`): Windows, Program Files, ProgramData, AppData, thư mục ứng dụng đã cài, thư mục gốc của người dùng, dữ liệu Zalo, cơ sở dữ liệu, ổ đĩa ảo, thư mục bạn loại trừ.
 - **Không đi qua junction / symlink** khi đo và khi xóa.
 - **Kiểm tra lại ngay trước khi xóa:** file đổi dung lượng hoặc ngày sửa từ lúc quét thì bỏ qua. File trùng luôn giữ ít nhất một bản còn nguyên.
+- **Kết quả lưu từ lần trước chỉ để xem:** lõi từ chối xóa cho tới khi quét lại xong. File `scan.bin` và `hashes.bin` trong `%LOCALAPPDATA%\CleanHoloAI` có tên thư mục, tên file từ 1 MB và mã SHA-256; không gửi đi đâu, tắt hoặc xóa được trong Cài đặt.
 - **File bạn chọn vào Thùng rác**; chỉ danh mục cache cố định (`src/Junk.cs`) mới bị xóa thẳng.
 - Không nhúng khóa, mật khẩu hay tài khoản nào trong mã nguồn.
 

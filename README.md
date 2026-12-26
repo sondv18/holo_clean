@@ -3,7 +3,7 @@
 Dọn đúng chỗ, xóa đúng thứ. Phần mềm Windows miễn phí, không quảng cáo, chạy hoàn toàn trên máy.
 
 - **Dọn dẹp rác:** file tạm cũ, cache trình duyệt, báo cáo sự cố, ảnh thu nhỏ, Thùng rác.
-- **Phân tích dung lượng:** đi từng thư mục để biết chỗ nào chiếm nhiều.
+- **Phân tích dung lượng:** đi từng thư mục để biết chỗ nào chiếm nhiều, tính theo phần thật sự chiếm trên đĩa. Kết quả được lưu lại để lần sau mở là thấy ngay.
 - **Tệp trùng lặp** (so SHA-256), **tệp lớn**, **tệp lâu không dùng**, **thư mục rỗng**.
 - **Dọn cho lập trình:** Gradle, npm, Composer, pip, Pub, NuGet, VS Code; `node_modules`, `vendor`, `build` trong dự án cũ.
 - **Dữ liệu AI:** Hugging Face, Ollama, Whisper, PyTorch.
@@ -27,6 +27,7 @@ powershell -ExecutionPolicy Bypass -File scripts/package.ps1  # release\: portab
 src/Guard.cs     hàng rào an toàn, mọi thao tác xóa đều đi qua
 src/Junk.cs      danh mục cache được xóa thẳng
 src/Scanner.cs   quét ổ, tìm trùng, đưa vào Thùng rác
+src/Index.cs     lưu kết quả quét và mã SHA-256 trên máy
 src/Windows.cs   ứng dụng đã cài, chương trình khởi động
 src/Bridge.cs    cầu nối với giao diện, cài đặt, lịch sử
 src/App.cs       cửa sổ + WebView2

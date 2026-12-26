@@ -6,7 +6,7 @@ const read = (f) => fs.readFileSync(new URL(f, root), 'utf8');
 const window = {}; new Function('window', read('web/en.js'))(window);
 const need = new Set([...read('web/app.js').matchAll(/\bt\('((?:[^'\\]|\\.)*)'/g)].map((m) => m[1]));
 const viet = /[à-ỹđ]/i;
-for (const f of ['Guard', 'Junk', 'Scanner', 'Windows', 'Native', 'Bridge'])
+for (const f of ['Guard', 'Junk', 'Scanner', 'Index', 'Windows', 'Native', 'Bridge'])
   for (const m of read(`src/${f}.cs`).replace(/^\s*\/\/.*$/gm, '').matchAll(/"((?:[^"\\\n]|\\.)*)"/g)) if (viet.test(m[1])) need.add(m[1]);
 const skip = new Set([': bỏ qua vì ', ' đang chạy', ': bỏ qua vì không còn bản nào được giữ lại', 'Không mở được ', 'Có lỗi: ']);
 const miss = [...need].filter((k) => !skip.has(k) && !(k in window.EN));

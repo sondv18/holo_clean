@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Lớp mỏng gọi Win32: liệt kê thư mục nhanh, xóa file, Thùng rác. Chỉ dành cho x64.
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Runtime.InteropServices;
@@ -16,6 +17,9 @@ namespace HoloClean
         public bool IsCloud;     // file chỉ nằm trên đám mây (OneDrive): đọc là sẽ tải về
         public bool IsSystem;
         public long Size;
+        public long Alloc;       // dung lượng thật trên đĩa (file nén, file thưa, OneDrive chưa tải thì nhỏ hơn Size)
+        public ulong Id;         // mã file trên ổ; hai tên cùng mã là hardlink. 0 = không biết
+        public long Change;      // ChangeTime của NTFS, hệ thống tự ghi mỗi khi file đổi
         public DateTime Write, Create, Access;
         public DateTime Newest { get { return Write > Create ? Write : Create; } }
     }
@@ -76,15 +80,84 @@ namespace HoloClean
             return dir.EndsWith("\\") ? dir + name : dir + "\\" + name;
         }
 
-        static DateTime Time(uint hi, uint lo)
+        static DateTime Time(uint hi, uint lo) { return Time(((long)hi << 32) | lo); }
+        static DateTime Time(long t)
         {
-            long t = ((long)hi << 32) | lo;
             try { return t <= 0 ? DateTime.MinValue : DateTime.FromFileTimeUtc(t); }
             catch (ArgumentOutOfRangeException) { return DateTime.MinValue; }
         }
 
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        static extern bool GetFileInformationByHandleEx(SafeFileHandle h, int cls, IntPtr buf, int size);
+        const int BufSize = 1 << 16;
+        static readonly ConcurrentBag<IntPtr> Bufs = new ConcurrentBag<IntPtr>();
+
         /// <summary>Liệt kê một thư mục. Trả về false nếu không đọc được (thiếu quyền...).</summary>
         public static bool List(string dir, List<Entry> into)
+        {
+            into.Clear();
+            IntPtr b;
+            if (!Bufs.TryTake(out b)) b = Marshal.AllocHGlobal(BufSize);
+            try
+            {
+                // Một lần gọi trả về cả lô, kèm dung lượng thật trên đĩa và mã file mà không phải mở từng file
+                using (SafeFileHandle h = CreateFileW(Long(dir.EndsWith(":") ? dir + "\\" : dir), 1, 7, IntPtr.Zero, 3, 0x02000000, IntPtr.Zero))
+                {
+                    if (h.IsInvalid) return false;
+                    while (GetFileInformationByHandleEx(h, 10, b, BufSize)) // FileIdBothDirectoryInfo
+                        for (int at = 0; ;)
+                        {
+                            IntPtr p = b + at;
+                            string name = Marshal.PtrToStringUni(p + 104, Marshal.ReadInt32(p, 60) / 2);
+                            if (name != "." && name != "..")
+                            {
+                                Entry e = new Entry();
+                                e.Name = name;
+                                uint attr = (uint)Marshal.ReadInt32(p, 56);
+                                Flags(ref e, attr, (attr & A_REPARSE) != 0 ? (uint)Marshal.ReadInt32(p, 64) : 0);
+                                e.Create = Time(Marshal.ReadInt64(p, 8)); e.Access = Time(Marshal.ReadInt64(p, 16)); e.Write = Time(Marshal.ReadInt64(p, 24));
+                                e.Change = Marshal.ReadInt64(p, 32);
+                                if (!e.IsDir) { e.Size = Marshal.ReadInt64(p, 40); e.Alloc = Marshal.ReadInt64(p, 48); }
+                                e.Id = (ulong)Marshal.ReadInt64(p, 96);
+                                into.Add(e);
+                            }
+                            int next = Marshal.ReadInt32(p);
+                            if (next == 0) break;
+                            at += next;
+                        }
+                    int err = Marshal.GetLastWin32Error();
+                    if (err == 18) return true; // ERROR_NO_MORE_FILES
+                    // Hệ thống tập tin không hỗ trợ kiểu đọc theo lô: dùng cách cũ
+                    if (into.Count == 0 && (err == 1 || err == 50 || err == 87 || err == 124)) return ListSlow(dir, into);
+                    return false;
+                }
+            }
+            finally { Bufs.Add(b); }
+        }
+
+        static void Flags(ref Entry e, uint attr, uint tag)
+        {
+            e.IsDir = (attr & A_DIR) != 0;
+            // Thẻ 0x9000x01A là thư mục OneDrive bình thường, không phải lối tắt
+            e.IsLink = (attr & A_REPARSE) != 0 && (tag & 0xFFFF0FFF) != 0x9000001A;
+            e.IsCloud = (attr & (A_OFFLINE | A_RECALL_OPEN | A_RECALL_DATA)) != 0;
+            e.IsSystem = (attr & A_SYSTEM) != 0;
+        }
+
+        /// <summary>ChangeTime hiện tại của file đang mở; 0 nếu không biết.</summary>
+        public static long ChangeTime(SafeFileHandle h)
+        {
+            IntPtr b = Marshal.AllocHGlobal(40);
+            try { return GetFileInformationByHandleEx(h, 0, b, 40) ? Marshal.ReadInt64(b, 24) : 0; } // FileBasicInfo
+            finally { Marshal.FreeHGlobal(b); }
+        }
+        public static long ChangeTime(string path)
+        {
+            using (SafeFileHandle h = CreateFileW(Long(path), 0x80, 7, IntPtr.Zero, 3, 0, IntPtr.Zero)) return h.IsInvalid ? 0 : ChangeTime(h);
+        }
+
+        public static bool ListSlow(string dir, List<Entry> into)
         {
             into.Clear();
             FindData d;
@@ -97,13 +170,9 @@ namespace HoloClean
                     if (d.Name == "." || d.Name == "..") continue;
                     Entry e = new Entry();
                     e.Name = d.Name;
-                    e.IsDir = (d.Attr & A_DIR) != 0;
-                    // Thẻ 0x9000x01A là thư mục OneDrive bình thường, không phải lối tắt
-                    bool cloudTag = (d.Tag & 0xFFFF0FFF) == 0x9000001A;
-                    e.IsLink = (d.Attr & A_REPARSE) != 0 && !cloudTag;
-                    e.IsCloud = (d.Attr & (A_OFFLINE | A_RECALL_OPEN | A_RECALL_DATA)) != 0;
-                    e.IsSystem = (d.Attr & A_SYSTEM) != 0;
+                    Flags(ref e, d.Attr, d.Tag);
                     e.Size = e.IsDir ? 0 : ((long)d.SizeHi << 32) | d.SizeLo;
+                    e.Alloc = e.IsCloud ? 0 : e.Size;
                     e.Write = Time(d.WriteHi, d.WriteLo);
                     e.Create = Time(d.CreateHi, d.CreateLo);
                     e.Access = Time(d.AccessHi, d.AccessLo);
@@ -130,10 +199,7 @@ namespace HoloClean
             FindClose(h);
             Entry e = new Entry();
             e.Name = d.Name;
-            e.IsDir = (d.Attr & A_DIR) != 0;
-            e.IsLink = (d.Attr & A_REPARSE) != 0 && (d.Tag & 0xFFFF0FFF) != 0x9000001A;
-            e.IsCloud = (d.Attr & (A_OFFLINE | A_RECALL_OPEN | A_RECALL_DATA)) != 0;
-            e.IsSystem = (d.Attr & A_SYSTEM) != 0;
+            Flags(ref e, d.Attr, d.Tag);
             e.Size = e.IsDir ? 0 : ((long)d.SizeHi << 32) | d.SizeLo;
             e.Write = Time(d.WriteHi, d.WriteLo);
             e.Create = Time(d.CreateHi, d.CreateLo);
@@ -189,6 +255,37 @@ namespace HoloClean
                 if (h.IsInvalid || !GetFileInformationByHandle(h, out i)) return null;
                 return i.Volume + ":" + i.IndexHi + ":" + i.IndexLo;
             }
+        }
+    }
+
+    /// <summary>Ổ cứng vật lý đứng sau một ổ đĩa (C:, D:).</summary>
+    public class Disk
+    {
+        public string Key;   // hai ổ đĩa cùng Key là chung một ổ cứng
+        public bool Hdd, Ntfs;
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern SafeFileHandle CreateFileW(string path, uint access, uint share, IntPtr sec, uint disp, uint flags, IntPtr tmpl);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        static extern bool DeviceIoControl(SafeFileHandle h, uint code, byte[] i, int il, byte[] o, int ol, out int got, IntPtr ov);
+
+        public static Disk Of(string root)
+        {
+            Disk d = new Disk();
+            d.Key = root.Substring(0, 1).ToUpperInvariant(); // không hỏi được thì coi như ổ riêng
+            try { d.Ntfs = new DriveInfo(d.Key).DriveFormat == "NTFS"; } catch (IOException) { } catch (UnauthorizedAccessException) { }
+            using (SafeFileHandle h = CreateFileW(@"\\.\" + d.Key + ":", 0, 3, IntPtr.Zero, 3, 0, IntPtr.Zero)) // không xin quyền đọc nên không cần quản trị
+            {
+                if (h.IsInvalid) return d;
+                int n;
+                byte[] o = new byte[256];
+                if (DeviceIoControl(h, 0x560000, null, 0, o, o.Length, out n, IntPtr.Zero) && n >= 12) d.Key = "disk" + BitConverter.ToInt32(o, 8); // VOLUME_GET_VOLUME_DISK_EXTENTS
+                byte[] q = new byte[12];
+                q[0] = 7; // StorageDeviceSeekPenaltyProperty
+                if (DeviceIoControl(h, 0x2D1400, q, q.Length, o, 12, out n, IntPtr.Zero) && n >= 9) d.Hdd = o[8] != 0;
+            }
+            return d;
         }
     }
 

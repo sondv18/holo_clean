@@ -8,7 +8,7 @@ using Microsoft.Win32;
 
 namespace HoloClean
 {
-    public class AppItem { public int Id; public string Name, Publisher, Version, Date, Command, Location; public long Size; }
+    public class AppItem { public int Id; public string Name, Publisher, Version, Date, Command, Location; public long Size; public bool DateGuess; }
 
     public static class Apps
     {
@@ -45,6 +45,12 @@ namespace HoloClean
                             AppItem a = new AppItem();
                             a.Name = name; a.Publisher = S(k, "Publisher"); a.Version = S(k, "DisplayVersion");
                             a.Date = S(k, "InstallDate"); a.Command = cmd; a.Location = S(k, "InstallLocation").Trim('"').TrimEnd('\\');
+                            DateTime day;
+                            if (!DateTime.TryParseExact(a.Date, "yyyyMMdd", System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.None, out day))
+                            {
+                                a.Date = GuessDate(a.Location, cmd);
+                                a.DateGuess = a.Date.Length > 0;
+                            }
                             long kb; long.TryParse(S(k, "EstimatedSize"), out kb);
                             a.Size = kb * 1024;
                             m[name + "|" + a.Version] = a;
@@ -53,6 +59,18 @@ namespace HoloClean
                     catch (System.Security.SecurityException) { }
                 }
             }
+        }
+
+        /// <summary>Trình cài đặt không ghi ngày: lấy ngày tạo thư mục cài đặt (hoặc thư mục chứa trình gỡ). Rỗng nếu không biết.</summary>
+        public static string GuessDate(string location, string command)
+        {
+            string dir = location.Length > 3 && location[1] == ':' && Fs.IsDir(location) ? location : null;
+            string exe, args;
+            if (dir == null && Split(command, File.Exists, out exe, out args)) dir = Path.GetDirectoryName(exe);
+            if (dir == null || dir.Length <= 3 || Guard.In(dir, Environment.GetFolderPath(Environment.SpecialFolder.Windows))
+                || Guard.In(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), dir)) return "";
+            Entry? e = Fs.Stat(dir);
+            return e == null || e.Value.Create == DateTime.MinValue ? "" : e.Value.Create.ToLocalTime().ToString("yyyyMMdd", System.Globalization.CultureInfo.InvariantCulture);
         }
 
         /// <summary>Tách lệnh gỡ thành chương trình và tham số; đường dẫn có thể thiếu dấu nháy.</summary>

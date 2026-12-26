@@ -17,8 +17,8 @@ namespace HoloClean
     public class Settings
     {
         public string Name = "", Lang = "vi", Mode = "system", Accent = "blue";
-        public int OldMonths = 6, LargeMb = 100, DupMb = 1, TempHours = 72, Accepted = 0;
-        public List<string> Excluded = new List<string>();
+        public int OldMonths = 6, LargeMb = 100, DupMb = 1, TempHours = 72, Accepted = 0, KeepScan = 1, AutoScan = 1;
+        public List<string> Excluded = new List<string>(), SkipDrives = new List<string>();
     }
 
     public static class Store
@@ -42,6 +42,16 @@ namespace HoloClean
                 if (File.Exists(P(f))) File.Replace(tmp, P(f), null); else File.Move(tmp, P(f));
             }
         }
+        public static void SaveBytes(string f, Action<Stream> write)
+        {
+            lock (Gate)
+            {
+                string tmp = P(f) + ".tmp";
+                using (FileStream s = File.Create(tmp)) write(s);
+                if (File.Exists(P(f))) File.Replace(tmp, P(f), null); else File.Move(tmp, P(f));
+            }
+        }
+        public static void Delete(params string[] names) { lock (Gate) foreach (string n in names) File.Delete(P(n)); }
         public static JavaScriptSerializer Json() { JavaScriptSerializer j = new JavaScriptSerializer(); j.MaxJsonLength = int.MaxValue; return j; }
         public static void Log(object o) { lock (Gate) File.AppendAllText(P("history.jsonl"), Json().Serialize(o) + "\n", Encoding.UTF8); }
         public static List<object> History()
@@ -69,8 +79,11 @@ namespace HoloClean
         Settings _set;
         ScanIndex _ix;
         List<AppItem> _apps;
-        Job _job;
-        public volatile bool Deleting;
+        HashCache _hash;
+        // Hai làn việc chạy song song được: "index" (quét, đo, tìm trùng, đưa vào Thùng rác) và "junk" (rác, cache)
+        readonly Dictionary<string, Job> _jobs = new Dictionary<string, Job>();
+        volatile string _deleting;
+        public bool Deleting { get { return _deleting != null; } }
 
         public Bridge(MainForm form, Action<string> post)
         {
@@ -105,6 +118,7 @@ namespace HoloClean
             s.DupMb = Math.Max(1, Math.Min(10000, s.DupMb));
             s.TempHours = Math.Max(24, Math.Min(8760, s.TempHours));
             if (s.Excluded == null) s.Excluded = new List<string>();
+            s.SkipDrives = (s.SkipDrives ?? new List<string>()).Where(d => d != null && d.Length == 3 && d.EndsWith(@":\")).Distinct().ToList();
             if (s.Lang != "en") s.Lang = "vi";
             s.Name = (s.Name ?? "").Trim();
             if (s.Name.Length > 40) s.Name = s.Name.Substring(0, 40);
@@ -120,7 +134,11 @@ namespace HoloClean
             catch (InvalidOperationException) { }
         }
 
-        public void CancelJob() { Job j = _job; if (j != null) j.Cancel = true; }
+        /// <summary>Dừng việc của một làn; để trống là dừng tất cả.</summary>
+        public void CancelJob(string slot = "")
+        {
+            lock (_jobs) foreach (KeyValuePair<string, Job> p in _jobs) if (slot.Length == 0 || slot == p.Key) p.Value.Cancel = true;
+        }
 
         public void Handle(string json)
         {
@@ -130,7 +148,7 @@ namespace HoloClean
             object id = m.ContainsKey("id") ? m["id"] : null;
             Dictionary<string, object> a = (m.ContainsKey("args") ? m["args"] as Dictionary<string, object> : null) ?? new Dictionary<string, object>();
             if (method == "window") { _form.WindowCommand(Str(a, "cmd")); return; }
-            if (method == "cancel") { CancelJob(); return; }
+            if (method == "cancel") { CancelJob(Str(a, "slot")); return; }
             Thread t = new Thread(delegate() // STA vì lệnh Thùng rác của Windows cần
             {
                 try { Post(new { id = id, ok = true, data = Run(method, a) }); }
@@ -150,18 +168,62 @@ namespace HoloClean
         }
         static HashSet<int> Ints(Dictionary<string, object> a, string k) { return new HashSet<int>(Strs(a, k).Select(int.Parse)); }
 
-        T Exclusive<T>(bool deleting, Func<Job, T> work)
+        T Exclusive<T>(string slot, bool deleting, Func<Job, T> work)
         {
             if (deleting && _set.Accepted < TermsVersion) throw new UserError("Hãy đồng ý điều khoản sử dụng trước khi dọn.");
             Job j = new Job();
-            j.Progress = delegate(object o) { Post(new { ev = "progress", data = o }); };
-            if (Interlocked.CompareExchange(ref _job, j, null) != null) throw new UserError("Đang có việc khác chạy, hãy chờ xong hoặc bấm Dừng.");
-            Deleting = deleting;
+            j.Progress = delegate(object o) { Post(new { ev = "progress", slot = slot, data = o }); };
+            lock (_jobs)
+            {
+                if (_jobs.ContainsKey(slot) || (deleting && _deleting != null)) throw new UserError("Đang có việc khác chạy, hãy chờ xong hoặc bấm Dừng.");
+                _jobs[slot] = j;
+                if (deleting) _deleting = slot;
+            }
             try { return work(j); }
-            finally { Deleting = false; Interlocked.Exchange(ref _job, null); }
+            finally { lock (_jobs) { _jobs.Remove(slot); if (deleting) _deleting = null; } }
         }
 
         ScanIndex Ix() { if (_ix == null) throw new UserError("Chưa quét ổ đĩa."); return _ix; }
+        /// <summary>Chỉ mục vừa quét trong phiên này. Kết quả nạp từ lần trước không được dùng để xóa.</summary>
+        ScanIndex Fresh()
+        {
+            if (Ix().Stale) throw new UserError("Đây là kết quả lần trước, hãy quét lại xong rồi mới xóa.");
+            return _ix;
+        }
+
+        void Keep()
+        {
+            Thread t = new Thread(delegate()
+            {
+                try
+                {
+                    MemoryStream m = new MemoryStream();
+                    object s;
+                    lock (_ixGate)
+                    {
+                        if (_set.KeepScan == 0 || _ix == null || _ix.Stale) return;
+                        s = Summary();
+                        IndexFile.Save(_ix, m);
+                    }
+                    Store.Save("summary.json", s);
+                    Store.SaveBytes("scan.bin", delegate(Stream f) { m.WriteTo(f); });
+                    if (_set.KeepScan == 0) Forget(); // vừa tắt trong lúc đang ghi
+                }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+            });
+            t.IsBackground = true;
+            t.Start();
+        }
+        static void Forget() { Store.Delete("scan.bin", "hashes.bin", "summary.json"); }
+        HashCache Hashes()
+        {
+            if (_hash != null) return _hash;
+            try { if (_set.KeepScan != 0 && File.Exists(Store.P("hashes.bin"))) using (FileStream f = File.OpenRead(Store.P("hashes.bin"))) return _hash = HashCache.Load(f); }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+            return _hash = new HashCache();
+        }
 
         object Run(string method, Dictionary<string, object> a)
         {
@@ -173,56 +235,77 @@ namespace HoloClean
                 case "accept": _set.Accepted = TermsVersion; Store.Save("settings.json", _set); return true;
                 case "save": return Save(a);
                 case "pickFolder": return PickFolder();
-                case "junkScan": return Exclusive<object>(false, delegate(Job j) { return Cats(_junk.Scan(j)); });
+                case "junkScan": return Exclusive<object>("junk", false, delegate(Job j) { return Cats(_junk.Scan(j)); });
                 case "junkClean":
-                    return Exclusive<object>(true, delegate(Job j) { return Done("junk", string.Join(", ", Strs(a, "ids")), _junk.Clean(Strs(a, "ids"), j)); });
+                    return Exclusive<object>("junk", true, delegate(Job j) { return Done("junk", string.Join(", ", Strs(a, "ids")), _junk.Clean(Strs(a, "ids"), j)); });
+                case "loadIndex":
+                    {
+                        if (_set.KeepScan == 0 || !File.Exists(Store.P("scan.bin"))) return null;
+                        ScanIndex old;
+                        using (FileStream f = File.OpenRead(Store.P("scan.bin"))) old = IndexFile.Load(f);
+                        lock (_ixGate) { if (_ix == null) _ix = old; return _ix == null ? null : Summary(); }
+                    }
+                case "forget": Forget(); _hash = null; return true;
                 case "scan":
-                    return Exclusive<object>(false, delegate(Job j)
+                    return Exclusive<object>("index", false, delegate(Job j)
                     {
                         LoadInstallDirs();
-                        ScanIndex x = new Scanner(_guard).Scan(FixedDrives().Select(d => d.Name), j);
+                        List<string> roots = FixedDrives().Select(d => d.Name).Where(d => !_set.SkipDrives.Contains(d)).ToList();
+                        if (roots.Count == 0) throw new UserError("Chưa chọn ổ nào để quét, hãy vào Cài đặt.");
+                        ScanIndex x = new Scanner(_guard).Scan(roots, j);
                         if (x == null) return null;
-                        lock (_ixGate) { _ix = x; object s = Summary(); Store.Save("summary.json", s); return s; }
+                        object s;
+                        lock (_ixGate) { _ix = x; s = Summary(); }
+                        Keep();
+                        return s;
                     });
                 case "dupScan":
-                    return Exclusive<object>(false, delegate(Job j)
+                    return Exclusive<object>("index", false, delegate(Job j)
                     {
                         // Mở một file lớn có thể bị phần mềm diệt virus giữ lại lâu. Việc này chỉ đọc nên khi bấm Dừng
                         // thì trả lời ngay, luồng đọc tự kết thúc sau.
-                        ScanIndex x = Ix();
+                        ScanIndex x = Fresh();
+                        HashCache cache = Hashes();
                         List<DupGroup> d = null;
                         Exception err = null;
-                        Thread w = new Thread(delegate() { try { d = Scanner.Duplicates(x, _set.DupMb * 1048576L, j); } catch (Exception e) { err = e; } });
+                        Thread w = new Thread(delegate() { 
+                            try { d = Scanner.Duplicates(x, _set.DupMb * 1048576L, j, cache); } catch (Exception e) { err = e; }
+                            // Lưu cả khi bấm Dừng giữa chừng, lần sau tìm tiếp chứ không đọc lại từ đầu
+                            try { cache.Prune(x); if (_set.KeepScan != 0) Store.SaveBytes("hashes.bin", cache.Save); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+                        });
                         w.IsBackground = true;
                         w.Start();
                         while (!w.Join(100)) if (j.Cancel) return null;
                         if (err != null) throw err;
                         if (d == null) return null;
-                        lock (_ixGate) { _ix.Dups = d; Store.Save("summary.json", Summary()); }
+                        lock (_ixGate) _ix.Dups = d;
+                        Keep();
                         return true;
                     });
                 case "devMeasure":
-                    return Exclusive<object>(false, delegate(Job j)
+                    return Exclusive<object>("index", false, delegate(Job j)
                     {
-                        lock (_ixGate) { bool all = Scanner.MeasureGenerated(Ix(), j); object s = Summary(); Store.Save("summary.json", s); return all ? s : null; }
+                        Scanner.MeasureGenerated(Fresh(), j, _ixGate);
+                        Keep();
+                        lock (_ixGate) return Summary();
                     });
                 case "folder": lock (_ixGate) return Folder(Str(a, "path"));
                 case "list": lock (_ixGate) return ListOf(Str(a, "kind"));
                 case "trash":
-                    return Exclusive<object>(true, delegate(Job j)
+                    return Exclusive<object>("index", true, delegate(Job j)
                     {
                         string kind = Str(a, "kind");
                         lock (_ixGate)
                         {
                             Remover r = new Remover(_guard, _trash);
-                            CleanResult c = kind == "dev" ? r.DevDirs(Ix(), Ints(a, "ids"), j)
-                                : kind == "empty" ? r.EmptyDirs(Ix(), new HashSet<string>(Strs(a, "ids")), j)
-                                : r.Files(Ix(), Ints(a, "ids"), kind == "dup", j);
-                            Store.Save("summary.json", Summary());
+                            CleanResult c = kind == "dev" ? r.DevDirs(Fresh(), Ints(a, "ids"), j)
+                                : kind == "empty" ? r.EmptyDirs(Fresh(), new HashSet<string>(Strs(a, "ids")), j)
+                                : r.Files(Fresh(), Ints(a, "ids"), kind == "dup", j);
+                            Keep();
                             return Done(kind, "", c);
                         }
                     });
-                case "apps": LoadInstallDirs(); return _apps.Select(x => new { id = x.Id, name = x.Name, publisher = x.Publisher, version = x.Version, date = x.Date, size = x.Size }).ToList();
+                case "apps": LoadInstallDirs(); return _apps.Select(x => new { id = x.Id, name = x.Name, publisher = x.Publisher, version = x.Version, date = x.Date, guess = x.DateGuess, size = x.Size }).ToList();
                 case "uninstall":
                     AppItem app = _apps.Find(delegate(AppItem x) { return x.Id == int.Parse(Str(a, "id")) && x.Name == Str(a, "name"); });
                     if (app == null) throw new UserError("Không tìm thấy ứng dụng, hãy tải lại danh sách.");
@@ -275,10 +358,10 @@ namespace HoloClean
             List<FileRec> old = Scanner.Old(x, _set.OldMonths, 10 << 20);
             return new
             {
-                time = Ms(x.Time), seconds = x.Seconds, files = x.TotalFiles, live = true,
+                time = Ms(x.Time), seconds = x.Seconds, files = x.TotalFiles, live = true, stale = x.Stale,
                 top = top.OrderByDescending(n => n.Size).Take(6).Select(n => new { path = n.Path, size = n.Size }).ToList(),
                 dup = x.Dups == null ? -1L : x.Dups.Sum(g => g.Size * (g.Files.Count - 1)),
-                large = large.Sum(f => f.Size), largeCount = large.Count, old = old.Sum(f => f.Size), oldCount = old.Count,
+                large = large.Sum(f => f.Disk), largeCount = large.Count, old = old.Sum(f => f.Disk), oldCount = old.Count,
                 dev = x.Dev.Sum(d => d.Dir.Size), devPending = x.Dev.Count(d => !d.Measured)
             };
         }
@@ -286,8 +369,10 @@ namespace HoloClean
         object Folder(string path)
         {
             ScanIndex x = Ix();
+            HashSet<Node> wait = new HashSet<Node>(); // thư mục còn phần chưa đo bên trong: không được hiện như đã đủ
+            foreach (DevDir d in x.Dev) if (!d.Measured) for (Node k = d.Dir; k != null && wait.Add(k); k = k.Parent) { }
             if (path.Length == 0)
-                return new { path = "", size = x.Roots.Sum(r => r.Size), kids = x.Roots.Select(Row).ToList(), files = new object[0] };
+                return new { path = "", size = x.Roots.Sum(r => r.Size), kids = x.Roots.Select(r => Row(r, wait)).ToList(), files = new object[0], gaps = x.Roots.Select(r => Gap(x, r, wait)).Where(g => g != null).ToList() };
             Node n = x.Find(path);
             if (n == null) throw new UserError("Không tìm thấy thư mục, hãy quét lại.");
             List<Entry> l = new List<Entry>();
@@ -295,11 +380,23 @@ namespace HoloClean
             return new
             {
                 path = n.Path, size = n.Size, unread = n.Unread, generated = (n.Area & Area.Generated) != 0,
-                kids = (n.Kids ?? new List<Node>()).Take(300).Select(Row).ToList(),
-                files = l.Where(e => !e.IsDir && !e.IsLink).OrderByDescending(e => e.Size).Take(100).Select(e => new { name = e.Name, size = e.Size }).ToList()
+                kids = (n.Kids ?? new List<Node>()).Take(300).Select(k => Row(k, wait)).ToList(), pending = wait.Contains(n), gaps = new object[] { n.Parent == null ? Gap(x, n, wait) : null }.Where(g => g != null).ToList(),
+                files = l.Where(e => !e.IsDir && !e.IsLink).OrderByDescending(e => e.Alloc).Take(100).Select(e => new { name = e.Name, size = e.Alloc }).ToList()
             };
         }
-        static object Row(Node k) { return new { name = k.Name, path = k.Path, size = k.Size, files = k.Files, kids = k.Kids != null, unread = k.Unread }; }
+        /// <summary>Phần Windows báo đã dùng mà không đo được: thư mục không có quyền đọc, điểm khôi phục, dữ liệu của hệ thống tập tin.</summary>
+        static object Gap(ScanIndex x, Node r, HashSet<Node> wait)
+        {
+            if (x.Stale || wait.Contains(r)) return null;
+            try
+            {
+                DriveInfo d = new DriveInfo(r.Name);
+                long gap = d.TotalSize - d.TotalFreeSpace - r.Size;
+                return gap < 512L << 20 ? null : new { name = r.Name, size = gap };
+            }
+            catch (IOException) { return null; }
+        }
+        static object Row(Node k, HashSet<Node> wait) { return new { pending = wait.Contains(k), name = k.Name, path = k.Path, size = k.Size, files = k.Files, kids = k.Kids != null, unread = k.Unread }; }
 
         object ListOf(string kind)
         {
@@ -307,7 +404,7 @@ namespace HoloClean
             if (kind == "large" || kind == "old")
             {
                 List<FileRec> l = kind == "large" ? Scanner.Large(x, _set.LargeMb * 1048576L) : Scanner.Old(x, _set.OldMonths, 10 << 20);
-                return new { total = l.Count, bytes = l.Sum(f => f.Size), rows = l.Take(MaxRows).Select(f => new { id = f.Id, path = f.Path, size = f.Size, time = Ms(kind == "old" ? f.Used : f.Write), locked = Scanner.Lock(f), project = (f.Dir.Area & Area.Project) != 0 }).ToList() };
+                return new { total = l.Count, bytes = l.Sum(f => f.Disk), rows = l.Take(MaxRows).Select(f => new { id = f.Id, path = f.Path, size = f.Disk, linked = f.Linked, time = Ms(kind == "old" ? f.Used : f.Write), locked = Scanner.Lock(f), project = (f.Dir.Area & Area.Project) != 0 }).ToList() };
             }
             if (kind == "dup")
             {
@@ -331,7 +428,10 @@ namespace HoloClean
             Normalize(s);
             s.Accepted = _set.Accepted;                 // hai mục này không nhận thẳng từ giao diện
             s.Excluded = _set.Excluded.Where(x => s.Excluded.Contains(x)).ToList();
+            bool off = s.KeepScan == 0 && _set.KeepScan != 0, on = s.KeepScan != 0 && _set.KeepScan == 0;
             _set = s; Apply(); Store.Save("settings.json", s);
+            if (off) Forget();
+            if (on) Keep();
             return s;
         }
 

@@ -67,7 +67,7 @@ namespace HoloClean
             // Đặt trên thư mục build, không đặt trong Temp thật
             W = Path.Combine(Path.GetFullPath(a[0]), "may-gia-" + Process.GetCurrentProcess().Id);
             Directory.CreateDirectory(W);
-            foreach (Action t in new Action[] { GuardRules, JunkClean, JunkBusyAndExcluded, ScanAndRemove, DupSafety, StartupToggle, SplitCommand })
+            foreach (Action t in new Action[] { GuardRules, JunkClean, JunkBusyAndExcluded, ScanAndRemove, DupSafety, ListBatch, RealSize, SavedIndex, HashMemory, StartupToggle, SplitCommand })
             {
                 Console.WriteLine(t.Method.Name);
                 try { t(); }
@@ -194,9 +194,12 @@ namespace HoloClean
             Is(oldf.Contains(big) && !oldf.Contains(recent) && !oldf.Contains(win) && !oldf.Contains(app) && !oldf.Contains(pvid), "danh sách file cũ");
             Is(ix.Dev.Count == 1 && ix.Dev[0].Dir.Path == W + @"\D1\web\node_modules", "node_modules chỉ tính khi có package.json, không tính lồng nhau");
             Is(!ix.Dev[0].Measured && ix.Find(W + @"\D1\web\node_modules").Size == 0, "phần tự sinh để đo sau");
-            long web = ix.Find(W + @"\D1\web").Size;
-            Is(Scanner.MeasureGenerated(ix, new Job()) && ix.Dev[0].Dir.Size == 2 * M + 10 && ix.Find(W + @"\D1\web").Size == web + 2 * M + 10, "đo phần tự sinh và cộng lên cha");
-            Is(Scanner.MeasureGenerated(ix, new Job()) && ix.Dev[0].Dir.Size == 2 * M + 10, "đo lại không cộng đôi");
+            long web = ix.Find(W + @"\D1\web").Size, gen = Alloc(W + @"\D1\web\node_modules"); object gate = new object();
+            Job stop = new Job(); stop.Progress = delegate { stop.Cancel = true; };
+            Scanner.MeasureGenerated(ix, stop, gate);
+            Is(!ix.Dev[0].Measured && ix.Dev[0].Dir.Size == 0, "dừng giữa chừng thì vẫn là chưa đo");
+            Is(gen >= 2 * M && Scanner.MeasureGenerated(ix, new Job(), gate) && ix.Dev[0].Dir.Size == gen && ix.Find(W + @"\D1\web").Size == web + gen, "đo tiếp phần tự sinh đủ số và cộng lên cha");
+            Is(Scanner.MeasureGenerated(ix, new Job(), gate) && ix.Dev[0].Dir.Size == gen, "đo lại không cộng đôi");
             List<string> empty = Scanner.Empty(ix).Select(n => n.Path).ToList();
             Is(empty.Contains(W + @"\D1\rong") && !empty.Contains(W + @"\D1\web\storage"), "thư mục rỗng, chừa dự án");
 
@@ -228,10 +231,9 @@ namespace HoloClean
             string near = F(@"trung\gan.bin", M, 1, 7); // giống đầu và cuối, khác ở giữa
             using (FileStream s = File.OpenWrite(near)) { s.Seek(M / 2, SeekOrigin.Begin); s.WriteByte(9); }
             string h1 = F(@"trung\cung.bin", M + 5, 1, 8);
-            ProcessStartInfo i = new ProcessStartInfo("cmd.exe", "/c mklink /H \"" + W + "\\trung\\cung2.bin\" \"" + h1 + "\""); i.UseShellExecute = false; i.CreateNoWindow = true; i.RedirectStandardOutput = true;
-            using (Process x = Process.Start(i)) x.WaitForExit();
+            Cmd("mklink /H \"" + W + "\\trung\\cung2.bin\" \"" + h1 + "\"");
             ScanIndex ix = new Scanner(g).Scan(new string[] { W + @"\trung" }, new Job());
-            ix.Dups = Scanner.Duplicates(ix, M, new Job());
+            ix.Dups = Scanner.Duplicates(ix, M, new Job(), new HashCache());
             Is(ix.Dups.Count == 1 && ix.Dups[0].Files.Count == 3, "một nhóm ba bản, loại file gần giống và hardlink");
             FakeTrash tr = new FakeTrash(); Remover rm = new Remover(g, tr);
             int[] all = ix.Dups[0].Files.Select(f => f.Id).ToArray();
@@ -243,6 +245,87 @@ namespace HoloClean
             Is(r.Files == 0 && File.Exists(a), "bản giữ lại đã hỏng thì không xóa");
             r = rm.Files(ix, new int[] { ida }, true, new Job());
             Is(r.Files == 1 && !File.Exists(a) && File.Exists(b), "xóa một bản, giữ bản kia");
+        }
+
+        static void Cmd(string c)
+        {
+            ProcessStartInfo i = new ProcessStartInfo("cmd.exe", "/c " + c); i.UseShellExecute = false; i.CreateNoWindow = true; i.RedirectStandardOutput = true;
+            using (Process x = Process.Start(i)) { x.StandardOutput.ReadToEnd(); x.WaitForExit(); if (x.ExitCode != 0) throw new Exception(c); }
+        }
+        static long Alloc(string dir)
+        {
+            List<Entry> l = new List<Entry>(); Fs.List(dir, l);
+            return l.Sum(e => e.IsDir ? Alloc(Fs.Join(dir, e.Name)) : e.Alloc);
+        }
+
+        static void ListBatch()
+        {
+            // Nhiều file tên dài để tràn qua nhiều lô 64 KB
+            string d = W + @"\nhieu"; Directory.CreateDirectory(d + @"\con-trong");
+            for (int k = 0; k < 700; k++) File.WriteAllBytes(d + "\\" + new string('x', 90) + "-tệp số " + k, new byte[k % 5]);
+            List<Entry> a = new List<Entry>(), b = new List<Entry>();
+            Is(Fs.List(d, a) && Fs.ListSlow(d, b) && a.Count == 701, "đọc theo lô đủ mục, được " + a.Count);
+            Func<Entry, string> key = delegate(Entry e) { return e.Name + e.IsDir + e.IsLink + e.Size + e.Write.Ticks + e.Create.Ticks; };
+            Is(a.Select(key).OrderBy(x => x).SequenceEqual(b.Select(key).OrderBy(x => x)), "đọc theo lô giống cách cũ");
+            Is(!Fs.List(W + @"\khong-co", a) && a.Count == 0, "thư mục không tồn tại");
+            Is(Fs.List(d + @"\con-trong", a) && a.Count == 0, "thư mục trống");
+            Disk disk = Disk.Of(W); Is(disk.Key.StartsWith("disk") && disk.Ntfs, "nhận ra ổ cứng vật lý: " + disk.Key);
+        }
+
+        static void RealSize()
+        {
+            int M = 1 << 20; string d = W + @"\that-su";
+            string one = F(@"that-su\a\goc.bin", 4 * M, 400, 3); Directory.CreateDirectory(d + @"\b");
+            Cmd("mklink /H \"" + d + "\\b\\ten-hai.bin\" \"" + one + "\"");
+            string z = F(@"that-su\nen.bin", 4 * M, 400, 0); Cmd("compact /c \"" + z + "\"");
+            Guard g = new Guard(Fake()); ScanIndex ix = new Scanner(g).Scan(new string[] { d }, new Job());
+            FileRec zip = ix.Files.First(f => f.Path == z);
+            Is(zip.Size == 4 * M && zip.Disk < M, "file nén tính theo phần chiếm trên đĩa, được " + zip.Disk);
+            Is(ix.Roots[0].Size == 4 * M + zip.Disk && ix.Roots[0].Files == 3, "hardlink chỉ tính một lần, được " + ix.Roots[0].Size);
+            Is(ix.Files.Count(f => f.Linked) == 2 && !zip.Linked, "đánh dấu file có tên khác");
+            FileRec link = ix.Files.First(f => f.Linked && f.Disk > 0);
+            CleanResult r = new Remover(g, new FakeTrash()).Files(ix, new int[] { link.Id }, false, new Job());
+            Is(r.Files == 1 && r.Bytes == 0 && ix.Roots[0].Size == 4 * M + zip.Disk, "xóa một tên của hardlink không báo giải phóng");
+
+            Seen s = new Seen(true); ulong far = 5000000, seq = (7UL << 48) | far;
+            Is(s.Add(far) && !s.Add(seq) && s.Add(far + 1) && s.Add(0) && s.Add(0), "bản đồ bit theo số thứ tự MFT"); s.Remove(seq); Is(s.Add(far), "trả lại file đã nhận");
+            Seen o = new Seen(false); Is(o.Add(far) && o.Add(seq) && !o.Add(seq), "ổ không phải NTFS dùng đủ mã");
+        }
+
+        static void SavedIndex()
+        {
+            int M = 1 << 20; F(@"luu\Phim ảnh\á.mkv", 2 * M, 400, 1); F(@"luu\web\package.json", 5, 1, 1); F(@"luu\web\node_modules\a.js", 9, 1, 1); Directory.CreateDirectory(W + @"\luu\rong");
+            ScanIndex a = new Scanner(new Guard(Fake())).Scan(new string[] { W + @"\luu" }, new Job());
+            MemoryStream m = new MemoryStream(); IndexFile.Save(a, m); byte[] raw = m.ToArray();
+            ScanIndex b = IndexFile.Load(new MemoryStream(raw));
+            Is(b != null && b.Stale && !a.Stale, "nạp lại thì chỉ để xem");
+            Is(b.TotalFiles == a.TotalFiles && b.Time == a.Time && b.Roots[0].Size == a.Roots[0].Size && b.Find(W + @"\luu\Phim ảnh").Size == a.Find(W + @"\luu\Phim ảnh").Size, "nạp lại đúng số liệu");
+            Is(b.Files.Count == 1 && b.Files[0].Path == a.Files[0].Path && b.Files[0].Write == a.Files[0].Write && b.Files[0].Disk == a.Files[0].Disk, "nạp lại đúng file");
+            Is(b.Dev.Count == 1 && !b.Dev[0].Measured && b.Dev[0].Project.Path == W + @"\luu\web", "nạp lại đúng thư mục tự sinh");
+            Is(Scanner.Empty(b).Count == 1 && Scanner.Old(b, 6, M).Count == 1, "danh sách dựng được từ bản nạp lại");
+            FakeTrash tr = new FakeTrash(); Remover rm = new Remover(new Guard(Fake()), tr); int refused = 0;
+            foreach (Action t in new Action[] { delegate { rm.Files(b, new int[] { b.Files[0].Id }, false, new Job()); }, delegate { rm.DevDirs(b, new int[] { b.Dev[0].Id }, new Job()); }, delegate { rm.EmptyDirs(b, new string[] { W + @"\luu\rong" }, new Job()); } })
+                try { t(); } catch (UserError) { refused++; }
+            Is(refused == 3 && tr.Sent.Count == 0 && Directory.Exists(W + @"\luu\rong"), "không xóa gì dựa vào kết quả lần trước");
+            Is(IndexFile.Load(new MemoryStream(raw.Take(raw.Length / 2).ToArray())) == null && IndexFile.Load(new MemoryStream(new byte[50])) == null && IndexFile.Load(new MemoryStream()) == null, "file lưu bị hỏng thì bỏ qua");
+        }
+
+        static void HashMemory()
+        {
+            int M = 1 << 20; string a = F(@"bam\1.bin", M, 9, 7), b = F(@"bam\2.bin", M, 9, 7), c = F(@"bam\3.bin", M, 9, 7);
+            Scanner sc = new Scanner(new Guard(Fake())); HashCache h = new HashCache();
+            Func<ScanIndex> scan = delegate { return sc.Scan(new string[] { W + @"\bam" }, new Job()); };
+            ScanIndex ix = scan();
+            Is(Scanner.Duplicates(ix, M, new Job(), h).Single().Files.Count == 3 && h.BytesRead == 3L * (M + (128 << 10)), "lần đầu đọc đủ, được " + h.BytesRead);
+            MemoryStream m = new MemoryStream(); h.Prune(ix); h.Save(m); m.Position = 0; h = HashCache.Load(m);
+            Is(Scanner.Duplicates(scan(), M, new Job(), h).Single().Files.Count == 3 && h.BytesRead == 0, "lần sau không đọc lại, đã đọc " + h.BytesRead);
+            // Sửa một byte ở giữa rồi đặt lại ngày sửa như cũ
+            DateTime t = File.GetLastWriteTimeUtc(c); ix = scan();
+            using (FileStream s = File.OpenWrite(c)) { s.Seek(M / 2, SeekOrigin.Begin); s.WriteByte(9); }
+            File.SetLastWriteTimeUtc(c, t);
+            Is(File.GetLastWriteTimeUtc(c) == t && Scanner.Duplicates(ix, M, new Job(), h).Single().Files.All(f => f.Path != c), "đổi nội dung mà giữ ngày sửa vẫn bị phát hiện");
+            Is(Scanner.Duplicates(scan(), M, new Job(), h).Single().Files.Count == 2, "quét lại cũng không lấy mã cũ");
+            Is(Scanner.Duplicates(scan(), M, new Job(), HashCache.Load(new MemoryStream(new byte[9]))).Count == 1, "bộ nhớ mã bị hỏng thì tính lại");
         }
 
         static void StartupToggle()
@@ -268,6 +351,10 @@ namespace HoloClean
             Is(Apps.Split(@"C:\Program Files\My App\un.exe /x", ex, out e, out a) && e.EndsWith("un.exe") && a == "/x", "thiếu nháy");
             Is(Apps.Split("MsiExec.exe /X{ABC}", ex, out e, out a) && a == "/X{ABC}", "msi");
             Is(!Apps.Split(@"C:\Khong\co.exe", ex, out e, out a), "không tồn tại");
+            F(@"Tools\CoNgay\un.exe", 5, 1, 1); string dir = W + @"\Tools\CoNgay"; DateTime day = new DateTime(2025, 3, 4, 12, 0, 0, DateTimeKind.Local);
+            Directory.SetCreationTime(dir, day);
+            Is(Apps.GuessDate(dir, "") == "20250304" && Apps.GuessDate("", "\"" + dir + "\\un.exe\" /S") == "20250304", "đoán ngày cài từ thư mục");
+            Is(Apps.GuessDate("", "MsiExec.exe /X{A}") == "" && Apps.GuessDate(@"D:\", "") == "", "không đoán bừa ngày cài");
         }
     }
 }

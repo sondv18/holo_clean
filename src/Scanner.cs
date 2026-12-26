@@ -22,6 +22,7 @@ namespace HoloClean
         public long OwnSize, OwnFiles;
         public DateTime Newest;        // file sửa gần nhất, không tính phần tự sinh
         public Area Area;
+        public int No;                 // số thứ tự khi lưu xuống file
         public bool Unread, HasLink;
         public string Path { get { return Parent == null ? Name : Fs.Join(Parent.Path, Name); } }
     }
@@ -31,9 +32,11 @@ namespace HoloClean
         public int Id;
         public Node Dir;
         public string Name;
-        public long Size;
+        public long Size, Disk;        // Disk: phần thật sự chiếm trên đĩa; 0 nếu là tên thứ hai của một file đã tính
+        public ulong Fid;
+        public long Change;
+        public bool Linked;            // còn tên khác trỏ vào cùng file: xóa một tên không giải phóng gì
         public DateTime Write, Used;
-        public bool Cloud;
         public string Path { get { return Fs.Join(Dir.Path, Name); } }
     }
 
@@ -49,6 +52,9 @@ namespace HoloClean
         public DateTime Time;
         public long TotalFiles, TotalBytes, Unread;
         public double Seconds;
+        public bool Stale;             // nạp lại từ lần trước: chỉ để xem
+        public Dictionary<Node, Seen> Seen = new Dictionary<Node, Seen>();
+        public Dictionary<Node, Disk> Disks = new Dictionary<Node, Disk>();
 
         public Node Find(string path)
         {
@@ -99,15 +105,21 @@ namespace HoloClean
             long files = 0, bytes = 0, unread = 0;
             string current = "";
             List<Thread> ts = new List<Thread>();
+            Dictionary<string, Pool> pools = new Dictionary<string, Pool>();
             foreach (string r in roots)
             {
                 Node n = new Node(); n.Name = r;
                 if (_g.IsExcluded(r)) n.Area = Area.Excluded;
                 ix.Roots.Add(n);
-                // Mỗi ổ một hàng đợi riêng để ổ cơ chậm không cản ổ SSD
-                Pool pool = new Pool();
+                Disk disk = Disk.Of(r);
+                ix.Disks[n] = disk;
+                ix.Seen[n] = new Seen(disk.Ntfs);
+                // Mỗi ổ cứng VẬT LÝ một hàng đợi: ổ cơ chậm không cản SSD, và C, D chung một ổ cứng thì không giành nhau đầu đọc
+                Pool pool;
+                if (pools.TryGetValue(disk.Key, out pool)) { pool.Push(n); continue; }
+                pools[disk.Key] = pool = new Pool();
                 pool.Push(n);
-                for (int i = 0; i < Workers; i++)
+                for (int i = 0; i < Workers(disk); i++)
                     ts.Add(new Thread(delegate()
                     {
                         List<Entry> l = new List<Entry>();
@@ -117,7 +129,7 @@ namespace HoloClean
                         {
                             string path = k.Path;
                             if (!Fs.List(path, l)) { k.Unread = true; Interlocked.Increment(ref unread); }
-                            Visit(k, path, l, mine, dev, pool);
+                            Visit(k, path, l, mine, dev, pool, ix.Seen[Root(k)]);
                             Interlocked.Add(ref files, k.OwnFiles);
                             Interlocked.Add(ref bytes, k.OwnSize);
                             current = path;
@@ -128,6 +140,8 @@ namespace HoloClean
             }
             Start(ts);
             if (job.Cancel) return null;
+            foreach (IGrouping<string, FileRec> g in ix.Files.Where(f => f.Fid != 0).GroupBy(f => Root(f.Dir).Name + f.Fid))
+                if (g.Skip(1).Any()) foreach (FileRec f in g) f.Linked = true;
             foreach (Node r in ix.Roots) Sum(r);
             int id = 1;
             foreach (FileRec f in ix.Files) f.Id = id++;
@@ -138,7 +152,8 @@ namespace HoloClean
             return ix;
         }
 
-        static int Workers { get { return Math.Max(2, Math.Min(4, Environment.ProcessorCount - 1)); } }
+        public static int SsdWorkers = 8, HddWorkers = 4;
+        static int Workers(Disk d) { return Math.Max(2, Math.Min(d.Hdd ? HddWorkers : SsdWorkers, Environment.ProcessorCount - 1)); }
         static void Start(List<Thread> ts)
         {
             foreach (Thread t in ts) { t.IsBackground = true; t.Priority = ThreadPriority.BelowNormal; t.Start(); }
@@ -164,15 +179,16 @@ namespace HoloClean
             }
         }
 
-        /// <summary>Đo node_modules, vendor, build... (rất nhiều file nhỏ nên tách khỏi lần quét chính). Dừng giữa chừng thì lần sau đo tiếp.</summary>
-        public static bool MeasureGenerated(ScanIndex ix, Job job)
+        /// <summary>Đo node_modules, vendor, build... (rất nhiều file nhỏ nên tách khỏi lần quét chính). Dừng giữa chừng thì lần sau đo tiếp.
+        /// Chỉ giữ khóa gate lúc cộng kết quả, nên giao diện vẫn xem được trong khi đo.</summary>
+        public static bool MeasureGenerated(ScanIndex ix, Job job, object gate)
         {
             long files = 0, bytes = 0;
             List<Thread> ts = new List<Thread>();
-            foreach (IGrouping<Node, DevDir> g in ix.Dev.Where(d => !d.Measured).GroupBy(d => Root(d.Dir)))
+            foreach (IGrouping<string, DevDir> g in ix.Dev.Where(d => !d.Measured).GroupBy(d => ix.Disks[Root(d.Dir)].Key))
             {
                 ConcurrentQueue<DevDir> q = new ConcurrentQueue<DevDir>(g);
-                for (int i = 0; i < Workers; i++)
+                for (int i = 0; i < Workers(ix.Disks[Root(g.First().Dir)]); i++)
                     ts.Add(new Thread(delegate()
                     {
                         DevDir d;
@@ -180,6 +196,8 @@ namespace HoloClean
                         while (!job.Cancel && q.TryDequeue(out d))
                         {
                             long size = 0, count = 0;
+                            Seen seen = ix.Seen[Root(d.Dir)];
+                            List<ulong> claimed = new List<ulong>();
                             Stack<string> st = new Stack<string>();
                             st.Push(d.Dir.Path);
                             while (st.Count > 0 && !job.Cancel)
@@ -191,14 +209,19 @@ namespace HoloClean
                                 {
                                     if (e.IsLink) continue;
                                     if (e.IsDir) { if (e.Name == ".pnpm") d.Shared = true; st.Push(Fs.Join(p, e.Name)); }
-                                    else { n++; own += e.Size; }
+                                    else
+                                    {
+                                        n++;
+                                        if (seen.Add(e.Id)) { own += e.Alloc; claimed.Add(e.Id); }
+                                    }
                                 }
                                 size += own; count += n;
                                 Interlocked.Add(ref files, n); Interlocked.Add(ref bytes, own);
                                 job.Report(delegate { return new { stage = "scan", files = Interlocked.Read(ref files), bytes = Interlocked.Read(ref bytes), path = p }; });
                             }
-                            if (job.Cancel) return;
-                            lock (ix)
+                            // Bỏ dở thì trả lại các file đã nhận, để lần sau đo lại không bị thiếu
+                            if (job.Cancel) { foreach (ulong id in claimed) seen.Remove(id); return; }
+                            lock (gate)
                             {
                                 d.Measured = true;
                                 for (Node k = d.Dir; k != null; k = k.Parent) { k.Size += size; k.Files += count; }
@@ -207,7 +230,7 @@ namespace HoloClean
                     }));
             }
             Start(ts);
-            foreach (Node r in ix.Roots) Resort(r);
+            lock (gate) foreach (Node r in ix.Roots) Resort(r);
             return !job.Cancel;
         }
         static Node Root(Node n) { while (n.Parent != null) n = n.Parent; return n; }
@@ -218,7 +241,7 @@ namespace HoloClean
             foreach (Node k in n.Kids) Resort(k);
         }
 
-        void Visit(Node n, string path, List<Entry> l, List<FileRec> mine, List<DevDir> dev, Pool pool)
+        void Visit(Node n, string path, List<Entry> l, List<FileRec> mine, List<DevDir> dev, Pool pool, Seen seen)
         {
             HashSet<string> names = null;
             if (l.Count < 5000)
@@ -238,12 +261,14 @@ namespace HoloClean
                 if (!e.IsDir)
                 {
                     n.OwnFiles++;
-                    if (!e.IsCloud) n.OwnSize += e.Size;
+                    // Hardlink: chỉ tính ở tên gặp trước. Tổng luôn đúng, còn phần chia giữa hai thư mục có thể đổi theo lần quét
+                    long disk = seen.Add(e.Id) ? e.Alloc : 0;
+                    n.OwnSize += disk;
                     if (e.Write > n.Newest) n.Newest = e.Write;
                     if (e.Size >= MinFile && !e.IsCloud)
                     {
                         FileRec f = new FileRec();
-                        f.Dir = n; f.Name = e.Name; f.Size = e.Size; f.Write = e.Write;
+                        f.Dir = n; f.Name = e.Name; f.Size = e.Size; f.Disk = disk; f.Fid = e.Id; f.Change = e.Change; f.Write = e.Write;
                         f.Used = e.Access > e.Newest ? e.Access : e.Newest;
                         mine.Add(f);
                     }
@@ -300,15 +325,15 @@ namespace HoloClean
 
         public static List<FileRec> Large(ScanIndex ix, long min)
         {
-            return ix.Files.Where(f => f.Size >= min && (f.Dir.Area & (Area.Excluded | Area.Generated)) == 0)
-                .OrderByDescending(f => f.Size).ToList();
+            return ix.Files.Where(f => f.Disk >= min && (f.Dir.Area & (Area.Excluded | Area.Generated)) == 0)
+                .OrderByDescending(f => f.Disk).ToList();
         }
 
         public static List<FileRec> Old(ScanIndex ix, int months, long min)
         {
             DateTime limit = DateTime.UtcNow.AddMonths(-months);
-            return ix.Files.Where(f => f.Dir.Area == Area.None && f.Size >= min && f.Used < limit && Lock(f) == null)
-                .OrderByDescending(f => f.Size).ToList();
+            return ix.Files.Where(f => f.Dir.Area == Area.None && f.Disk >= min && f.Used < limit && Lock(f) == null)
+                .OrderByDescending(f => f.Disk).ToList();
         }
 
         public static List<Node> Empty(ScanIndex ix)
@@ -331,21 +356,23 @@ namespace HoloClean
         }
 
         /// <summary>So nội dung thật bằng SHA-256; chỉ xét file ngoài dự án, ngoài vùng hệ thống và ứng dụng.</summary>
-        public static List<DupGroup> Duplicates(ScanIndex ix, long min, Job job)
+        public static List<DupGroup> Duplicates(ScanIndex ix, long min, Job job, HashCache cache)
         {
             List<List<FileRec>> bySize = ix.Files
                 .Where(f => f.Dir.Area == Area.None && f.Size >= min && Lock(f) == null)
-                .GroupBy(f => f.Size).Where(g => g.Count() > 1)
-                .OrderByDescending(g => g.Key).Select(g => g.ToList()).ToList();
+                .GroupBy(f => f.Size).Where(g => g.Skip(1).Any())
+                .OrderByDescending(g => g.Key)
+                .Select(g => { HashSet<string> ids = new HashSet<string>(); return g.Where(f => f.Fid == 0 || ids.Add(Root(f.Dir).Name + f.Fid)).ToList(); })
+                .Where(g => g.Count > 1).ToList();
             long total = bySize.Sum(g => Math.Min(g[0].Size, 128 << 10) * g.Count), done = 0;
             List<List<FileRec>> second = new List<List<FileRec>>();
             foreach (List<FileRec> g in bySize)
-                foreach (List<FileRec> s in Split(g, false, job, ref done, total, "dup1"))
+                foreach (List<FileRec> s in Split(g, false, cache, job, ref done, total, "dup1"))
                     second.Add(s);
             total = second.Sum(g => g[0].Size * g.Count); done = 0;
             List<DupGroup> r = new List<DupGroup>();
             foreach (List<FileRec> g in second)
-                foreach (List<FileRec> s in Split(g, true, job, ref done, total, "dup2"))
+                foreach (List<FileRec> s in Split(g, true, cache, job, ref done, total, "dup2"))
                 {
                     // Hai tên cùng một file vật lý (hardlink): xóa một tên chẳng giải phóng gì
                     HashSet<string> seen = new HashSet<string>();
@@ -360,7 +387,7 @@ namespace HoloClean
             return r;
         }
 
-        static List<List<FileRec>> Split(List<FileRec> g, bool full, Job job, ref long done, long total, string stage)
+        static List<List<FileRec>> Split(List<FileRec> g, bool full, HashCache cache, Job job, ref long done, long total, string stage)
         {
             Dictionary<string, List<FileRec>> m = new Dictionary<string, List<FileRec>>();
             foreach (FileRec f in g)
@@ -370,7 +397,18 @@ namespace HoloClean
                 long before = done;
                 string at = f.Path;
                 job.Report(delegate { return new { stage = stage, done = before, total = total, path = at }; });
-                try { h = Hash(f.Path, f.Size, full, job, ref done, total, stage); }
+                try
+                {
+                    h = cache.Get(f, full);
+                    // Bản ghi trong thư mục có thể cũ hơn file thật (hardlink), nên hỏi thẳng file trước khi tin mã đã nhớ
+                    if (h != null && full && Fs.ChangeTime(at) != f.Change) h = null;
+                    if (h == null)
+                    {
+                        long change;
+                        h = Hash(at, f.Size, full, job, ref done, total, stage, cache, out change);
+                        if (h != null && change == f.Change) cache.Put(f, full, h);
+                    }
+                }
                 catch (IOException) { }
                 catch (UnauthorizedAccessException) { }
                 done = before + (full ? f.Size : Math.Min(f.Size, 128 << 10));
@@ -382,8 +420,9 @@ namespace HoloClean
             return m.Values.Where(x => x.Count > 1).ToList();
         }
 
-        static string Hash(string path, long size, bool full, Job job, ref long done, long total, string stage)
+        static string Hash(string path, long size, bool full, Job job, ref long done, long total, string stage, HashCache cache, out long change)
         {
+            change = 0;
             byte[] buf = new byte[1 << 20];
             using (FileStream s = Fs.OpenRead(path))
             using (SHA256 sha = SHA256.Create())
@@ -407,6 +446,8 @@ namespace HoloClean
                         job.Report(delegate { return new { stage = stage, done = d, total = total, path = path }; });
                     }
                 sha.TransformFinalBlock(buf, 0, 0);
+                Interlocked.Add(ref cache.BytesRead, full ? size : Math.Min(size, 128 << 10));
+                change = Fs.ChangeTime(s.SafeFileHandle);
                 return Convert.ToBase64String(sha.Hash);
             }
         }
@@ -426,6 +467,9 @@ namespace HoloClean
         readonly ITrash _trash;
         public Remover(Guard g, ITrash t) { _g = g; _trash = t; }
 
+        /// <summary>Kết quả nạp từ lần trước có thể đã lỗi thời: không bao giờ xóa dựa vào nó.</summary>
+        static void NeedFresh(ScanIndex ix) { if (ix.Stale) throw new UserError("Đây là kết quả lần trước, hãy quét lại xong rồi mới xóa."); }
+
         static string Changed(FileRec f)
         {
             Entry? e = Fs.Stat(f.Path);
@@ -436,6 +480,7 @@ namespace HoloClean
 
         public CleanResult Files(ScanIndex ix, ICollection<int> ids, bool dup, Job job)
         {
+            NeedFresh(ix);
             CleanResult r = new CleanResult();
             HashSet<int> want = new HashSet<int>(ids);
             List<FileRec> todo = new List<FileRec>();
@@ -464,9 +509,10 @@ namespace HoloClean
                 string why = Scanner.Lock(f) != null ? "Mục bị khóa" : (_g.WhyNotTrash(path) ?? Changed(f) ?? _trash.Send(path));
                 if (why == null)
                 {
-                    r.Files++; r.Bytes += f.Size; gone.Add(f.Id);
-                    for (Node n = f.Dir; n != null; n = n.Parent) { n.Size -= f.Size; n.Files--; }
-                    f.Dir.OwnSize -= f.Size; f.Dir.OwnFiles--;
+                    long freed = f.Linked ? 0 : f.Disk;
+                    r.Files++; r.Bytes += freed; gone.Add(f.Id);
+                    for (Node n = f.Dir; n != null; n = n.Parent) { n.Size -= freed; n.Files--; }
+                    f.Dir.OwnSize -= freed; f.Dir.OwnFiles--;
                 }
                 else { r.Skipped++; r.Notes.Add(path + ": " + why); }
                 job.Report(delegate { return new { stage = "trash", files = r.Files, bytes = r.Bytes, path = path }; });
@@ -482,6 +528,7 @@ namespace HoloClean
 
         public CleanResult DevDirs(ScanIndex ix, ICollection<int> ids, Job job)
         {
+            NeedFresh(ix);
             CleanResult r = new CleanResult();
             foreach (DevDir d in ix.Dev.Where(x => x.Measured && ids.Contains(x.Id)).ToList())
             {
@@ -498,6 +545,7 @@ namespace HoloClean
 
         public CleanResult EmptyDirs(ScanIndex ix, ICollection<string> paths, Job job)
         {
+            NeedFresh(ix);
             CleanResult r = new CleanResult();
             foreach (Node n in Scanner.Empty(ix))
             {
